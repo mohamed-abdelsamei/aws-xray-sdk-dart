@@ -44,6 +44,16 @@ abstract interface class TraceContext {
 /// scope is open, then [toSubsegment] / [applyToSegment] serialize them onto
 /// the immutable X-Ray document when the scope closes. Internal — only the
 /// tracer constructs these.
+///
+/// A scope is serialized exactly once; after that it is closed. A write that
+/// arrives later (an un-awaited `captureAsync`, a [TraceContext] kept past its
+/// block, a tracer call from a zone whose trace already finalized) cannot
+/// reach the already-built document, so it is dropped. The first such write
+/// per scope is reported as a `late_write` diagnostic through the reporter of
+/// the scope's [TraceState]. That reporter belongs to the tracer that owns the
+/// scope's own trace, not to whatever trace is active in the zone at the time
+/// of the write: a leaked span written inside a later trace owned by another
+/// tracer still reports to the owner of the trace it came from.
 final class TraceScope implements TraceContext {
   TraceScope._({
     required this.id,
@@ -81,7 +91,7 @@ final class TraceScope implements TraceContext {
         namespace: namespace,
         startTime: nowSeconds(),
         parent: parent,
-      );
+      ).._state = parent._state;
 
   final String id;
   final String name;
@@ -97,7 +107,43 @@ final class TraceScope implements TraceContext {
   Object? _errorObject;
   HttpData? _http;
 
-  void addChild(Subsegment sub) => _children.add(sub);
+  // The trace this scope belongs to: set on the root by [TraceState], copied
+  // to each child at construction. Carries the late-write reporter.
+  TraceState? _state;
+
+  bool _closed = false;
+  bool _lateWriteReported = false;
+
+  /// Whether this scope was already serialized (or its trace finalized).
+  bool get isClosed => _closed;
+
+  /// Marks this scope closed without serializing it, for a trace that
+  /// finalized without building its document (unsampled, or a failure before
+  /// assembly). Idempotent.
+  void markClosed() => _closed = true;
+
+  /// Handles a write that reached this scope after it closed: the write is
+  /// dropped by the caller, and only the first late write on this scope is
+  /// reported. [what] describes it; it is built only on this closed path, so
+  /// open-scope writes allocate nothing extra.
+  void _lateWrite(String Function() what) {
+    if (_lateWriteReported) return;
+    _lateWriteReported = true;
+    _state?._reportLateWrite("X-Ray dropped ${what()} on '$name': written "
+        'after the entity was serialized; keep trace writes inside the traced '
+        'block (await captureAsync).');
+  }
+
+  /// Adds the closed [sub] as a child. Returns `false` (and drops it) if this
+  /// scope is already closed.
+  bool addChild(Subsegment sub) {
+    if (_closed) {
+      _lateWrite(() => "child subsegment '${sub.name}'");
+      return false;
+    }
+    _children.add(sub);
+    return true;
+  }
 
   /// Children ordered by start time, so concurrent `captureAsync` spans that
   /// close (and are appended) out of order still render as a chronological
@@ -118,27 +164,41 @@ final class TraceScope implements TraceContext {
   /// serialized entity by both [applyToSegment] (the `run` path) and
   /// [toSubsegment] (the `runLambda` path). Currently set only on the root by
   /// the server middleware.
-  void setHttp(HttpData http) => _http = http;
+  void setHttp(HttpData http) {
+    if (_closed) return _lateWrite(() => 'HTTP data');
+    _http = http;
+  }
 
   @override
-  void annotate(String key, Object value) =>
-      _annotations[sanitizeAnnotationKey(key)] = coerceAnnotationValue(value);
+  void annotate(String key, Object value) {
+    if (_closed) return _lateWrite(() => "annotation '$key'");
+    _annotations[sanitizeAnnotationKey(key)] = coerceAnnotationValue(value);
+  }
 
   @override
   void addMetadata(String key, Object value, {String namespace = 'default'}) {
+    if (_closed) return _lateWrite(() => "metadata '$key'");
     (_metadata[namespace] ??= {})[key] = value;
   }
 
   @override
   void setError(Object error) {
+    if (_closed) return _lateWrite(() => 'error');
     _error = true;
     _errorObject = error;
   }
 
   @override
   void setFault(Object error) {
+    if (_closed) return _lateWrite(() => 'fault');
     _fault = true;
     _errorObject = error;
+  }
+
+  // Closes the scope for serialization; serializing twice is a bug.
+  void _close() {
+    assert(!_closed, "TraceScope '$name' serialized twice");
+    _closed = true;
   }
 
   /// Records an uncaught error from the captured body as a fault, without
@@ -150,6 +210,7 @@ final class TraceScope implements TraceContext {
 
   /// Materializes this scope as a closed, immutable [Subsegment].
   Subsegment toSubsegment() {
+    _close();
     var sub = Subsegment.open(
       id: id,
       name: name,
@@ -174,6 +235,7 @@ final class TraceScope implements TraceContext {
 
   /// Folds this root scope's accumulated state onto [segment] and closes it.
   Segment applyToSegment(Segment segment) {
+    _close();
     var s = segment.close();
     if (_http != null) s = s.withHttp(_http!);
     _annotations.forEach((k, v) => s = s.annotate(k, v));
@@ -201,21 +263,60 @@ final class TraceScope implements TraceContext {
 /// different zones (e.g. an HTTP response stream consumed after the request
 /// returned), and so [sweep] can emit a best-effort document for any span whose
 /// close never fired.
+///
+/// Also holds the late-write reporter shared by every scope of the trace (see
+/// [TraceScope]). It reports to this trace's owner, regardless of which zone
+/// the late write happens in.
 final class TraceState {
-  TraceState(this.root);
+  TraceState(this.root, {void Function(String message)? onLateWrite})
+      : _onLateWrite = onLateWrite {
+    root._state = this;
+  }
 
   final TraceScope root;
+
+  final void Function(String message)? _onLateWrite;
+
+  void _reportLateWrite(String message) => _onLateWrite?.call(message);
 
   /// Open subsegments awaiting close, keyed by id. Each entry carries the
   /// [parent] scope to attach under and the latest [sub] document the tracer
   /// knows about (refreshed via [XRayTracer.updatePending] as the HTTP clients
   /// enrich it). [XRayTracer.endSubsegment] removes the entry on a normal
   /// close, so anything still here when its parent scope closes never closed.
-  final Map<String, ({TraceScope parent, Subsegment sub})> pending = {};
+  final Map<String, ({TraceScope parent, Subsegment sub})> _pending = {};
 
   /// Subsegment ids already attached or swept. Used to make a second close a
   /// no-op, including a late body-stream close after an incomplete sweep.
-  final Set<String> closedIds = {};
+  final Set<String> _closedIds = {};
+
+  /// Registers the just-begun [sub] as pending under [parent], clearing any
+  /// stale closed marker for its id.
+  void register(Subsegment sub, TraceScope parent) {
+    _closedIds.remove(sub.id);
+    _pending[sub.id] = (parent: parent, sub: sub);
+  }
+
+  /// Replaces the pending document for [sub] with this enriched copy, keeping
+  /// its parent. A no-op if [sub] is not pending.
+  void refresh(Subsegment sub) {
+    final entry = _pending[sub.id];
+    if (entry != null) _pending[sub.id] = (parent: entry.parent, sub: sub);
+  }
+
+  /// Attaches the closed [sub] to the parent it was registered under, or to
+  /// [fallback] (then [root]) if it was never registered. Returns `false`
+  /// without attaching, and without reporting anything, if [sub] was already
+  /// attached or swept (a late body-stream close after an incomplete sweep is
+  /// expected, not a bug). Also returns `false` if the parent scope was already
+  /// serialized; that write is dropped and reported as a late write by the
+  /// parent scope.
+  bool attach(Subsegment sub, {TraceScope? fallback}) {
+    if (_closedIds.contains(sub.id)) return false;
+    final parent = _pending.remove(sub.id)?.parent ?? fallback ?? root;
+    _closedIds.add(sub.id);
+    return parent.addChild(sub);
+  }
 
   /// Closes and attaches still-open spans before their parent scope is frozen.
   ///
@@ -229,15 +330,15 @@ final class TraceState {
   /// removes them), so this never double-closes.
   void sweep({TraceScope? parent}) {
     final keys = [
-      for (final entry in pending.entries)
+      for (final entry in _pending.entries)
         if (parent == null || identical(entry.value.parent, parent)) entry.key,
     ];
     for (final key in keys) {
-      final entry = pending.remove(key);
-      if (entry == null || closedIds.contains(key)) continue;
+      final entry = _pending.remove(key);
+      if (entry == null || _closedIds.contains(key)) continue;
       final sub = entry.sub.addMetadata('incomplete', true, namespace: 'xray');
       entry.parent.addChild(sub.close());
-      closedIds.add(key);
+      _closedIds.add(key);
     }
   }
 }

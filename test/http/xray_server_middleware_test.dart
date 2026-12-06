@@ -1,8 +1,25 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:aws_xray_sdk/aws_xray_sdk.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:test/test.dart';
+
+/// Returns a fixed decision and counts how often it is consulted.
+class _CountingSampler implements SamplingStrategy {
+  _CountingSampler(this.decision);
+
+  final bool decision;
+  int calls = 0;
+
+  @override
+  bool shouldSample(SamplingRequest request) {
+    calls++;
+    return decision;
+  }
+}
 
 class _RecordingSender extends Sender {
   final List<Map<String, Object?>> sent = [];
@@ -296,6 +313,142 @@ void main() {
       expect(seg.http?.response, isNull);
       expect((seg.error, seg.throttle, seg.fault), (false, false, true));
       expect(seg.cause?.exceptions.single.message, contains('boom'));
+    });
+  });
+
+  group('handleTraced upstream sampling', () {
+    late HttpServer server;
+    late InMemorySender sender;
+    late _CountingSampler sampler;
+
+    const root = '1-5759e988-bd862e3fe1be46a994272793';
+    const parent = '53995c3f42cd8ad8';
+
+    tearDown(() async {
+      await server.close(force: true);
+    });
+
+    // Serves one request through handleTraced whose handler makes an
+    // outbound traced call and then closes the response itself, as a normal
+    // dart:io handler does. Returns the response trace header and the
+    // outbound trace header; waits until handleTraced has finished.
+    Future<({String? response, String? outbound})> serve({
+      required bool decision,
+      String? requestTraceHeader,
+      bool trust = true,
+      void Function(Segment)? onSampledDrop,
+    }) async {
+      sender = InMemorySender();
+      sampler = _CountingSampler(decision);
+      final tracer = XRayTracer(
+        serviceName: 'edge-svc',
+        sender: sender,
+        sampling: sampler,
+        trustUpstreamSampling: trust,
+        onSampledDrop: onSampledDrop,
+      );
+      String? outbound;
+      final downstream = XRayBaseClient(
+        MockClient((req) async {
+          outbound = req.headers['X-Amzn-Trace-Id'];
+          return http.Response('ok', 200);
+        }),
+        tracer,
+      );
+      final done = Completer<void>();
+      server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((req) async {
+        await handleTraced(req, tracer, () async {
+          await downstream.get(Uri.parse('https://example.com/'));
+          req.response.statusCode = 200;
+          await req.response.close();
+        });
+        done.complete();
+      });
+
+      final client = HttpClient();
+      final req = await client
+          .getUrl(Uri.parse('http://127.0.0.1:${server.port}/orders'));
+      if (requestTraceHeader != null) {
+        req.headers.set('x-amzn-trace-id', requestTraceHeader);
+      }
+      final res = await req.close();
+      final header = res.headers.value('x-amzn-trace-id');
+      await res.drain<void>();
+      client.close();
+      await done.future;
+      return (response: header, outbound: outbound);
+    }
+
+    test('Sampled=1 is honored without calling a rejecting sampler', () async {
+      final r = await serve(
+          decision: false,
+          requestTraceHeader: 'Root=$root;Parent=$parent;Sampled=1');
+      expect(sampler.calls, 0);
+      expect(sender.segments, hasLength(1));
+      expect(r.outbound, contains('Sampled=1'));
+      expect(r.response, contains('Sampled=1'));
+    });
+
+    test('Sampled=0 is honored without calling an accepting sampler', () async {
+      var drops = 0;
+      final r = await serve(
+        decision: true,
+        requestTraceHeader: 'Root=$root;Parent=$parent;Sampled=0',
+        onSampledDrop: (_) => drops++,
+      );
+      expect(sampler.calls, 0);
+      expect(sender.segments, isEmpty);
+      expect(drops, 1);
+      expect(r.outbound, contains('Sampled=0'));
+      expect(r.response, contains('Sampled=0'));
+    });
+
+    final undecided = <String, String?>{
+      'Sampled=?': 'Root=$root;Parent=$parent;Sampled=?',
+      'no Sampled field': 'Root=$root;Parent=$parent',
+      'Sampled=x': 'Root=$root;Parent=$parent;Sampled=x',
+      'no header': null,
+    };
+    for (final MapEntry(key: label, value: header) in undecided.entries) {
+      for (final decision in [true, false]) {
+        test(
+            '$label: the sampler decides once and the response echoes it '
+            '(returns $decision)', () async {
+          final r = await serve(decision: decision, requestTraceHeader: header);
+          final flag = 'Sampled=${decision ? 1 : 0}';
+          expect(sampler.calls, 1);
+          expect(sender.segments, hasLength(decision ? 1 : 0));
+          expect(r.outbound, contains(flag));
+          expect(r.response, contains(flag));
+        });
+      }
+    }
+
+    test('a malformed Root starts a fresh trace but keeps Sampled=1', () async {
+      final r = await serve(
+          decision: false,
+          requestTraceHeader: 'Root=bad;Parent=$parent;Sampled=1');
+      expect(sampler.calls, 0);
+      expect(sender.segments, hasLength(1));
+      expect(sender.segments.single.traceId.toString(), isNot(root));
+      expect(r.response, contains('Sampled=1'));
+    });
+
+    test('trustUpstreamSampling: false ignores Sampled=1 and keeps linkage',
+        () async {
+      final dropped = <Segment>[];
+      final r = await serve(
+        decision: false,
+        trust: false,
+        requestTraceHeader: 'Root=$root;Parent=$parent;Sampled=1',
+        onSampledDrop: dropped.add,
+      );
+      expect(sampler.calls, 1);
+      expect(sender.segments, isEmpty);
+      expect(dropped.single.traceId.toString(), root);
+      expect(dropped.single.parentId, parent);
+      expect(r.response, contains('Sampled=0'));
     });
   });
 }

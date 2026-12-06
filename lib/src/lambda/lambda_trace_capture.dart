@@ -24,9 +24,10 @@ const _slotKey = #_xrayLambdaTraceHeaderSlot;
 /// [parentId] is the id of Lambda's auto-created `AWS::Lambda::Function`
 /// segment. When it is non-null, pass these fields to
 /// [XRayTracer.runLambda] so the handler span is parented under that facade
-/// segment. When it is null (no trace header captured yet), the only correct
-/// choice is a fresh top-level segment via [XRayTracer.run] — see
-/// [LambdaTraceCapture.context].
+/// segment. When it is null (no trace header captured, or one whose `Parent=`
+/// is missing or malformed), the only correct choice is a fresh top-level
+/// segment with a new trace id via [XRayTracer.run] — see
+/// [LambdaTraceCapture.context]. `XRay.runLambdaInvocation` does this for you.
 final class LambdaTraceContext {
   const LambdaTraceContext({
     required this.traceId,
@@ -59,15 +60,18 @@ final class LambdaTraceContext {
 /// ```dart
 /// final capture = LambdaTraceCapture();
 /// await capture.run(() => invokeAwsLambdaRuntime([
-///   // inside each handler:
+///   // inside each handler (XRay.runLambdaInvocation wraps all of this):
 ///   //   final ctx = capture.context();
 ///   //   if (ctx.parentId != null) {
 ///   //     return tracer.runLambda(ctx.traceId, ctx.parentId!,
 ///   //         runtimeCtx.functionName, fn, sampled: ctx.sampled);
 ///   //   }
+///   //   // No valid parent: start a fresh trace; never reuse the header Root.
 ///   //   return tracer.run(
-///   //       Segment.begin(name: runtimeCtx.functionName, traceId: ctx.traceId,
-///   //           origin: 'AWS::Lambda::Function'), fn);
+///   //       Segment.begin(name: runtimeCtx.functionName,
+///   //           traceId: TraceId.generate(),
+///   //           origin: 'AWS::Lambda::Function'),
+///   //       fn, sampled: TraceId.parseSampled(capture.rawHeader));
 /// ]));
 /// ```
 ///
@@ -132,13 +136,16 @@ final class LambdaTraceCapture {
   /// internally consistent, even if a concurrent `/invocation/next` poll
   /// overwrites the captured value mid-call (custom/batched runtimes).
   LambdaTraceContext context() {
-    final header = _slot.value;
+    final snap = lambdaHeaderSnapshot(this);
     return LambdaTraceContext(
-      traceId: TraceId.tryParse(header) ?? TraceId.generate(),
-      parentId: validParentId(header),
-      sampled: TraceId.parseSampled(header) ?? true,
+      traceId: snap.traceId,
+      parentId: snap.parentId,
+      sampled: snap.sampled ?? true,
     );
   }
+
+  // Set once the missing-parent diagnostic has been reported for this capture.
+  bool _missingContextReported = false;
 
   void _capture(String? header) {
     if (header == null || header.isEmpty) return;
@@ -148,6 +155,29 @@ final class LambdaTraceCapture {
     _slot.value = header;
     _fallback.value = header;
   }
+}
+
+/// Internal, hidden from the package barrel: reads [capture]'s current header
+/// once and parses all three fields from that one snapshot. [sampled] is the
+/// header's raw `Sampled=` flag (`null` when absent or unrecognised), unlike
+/// [LambdaTraceContext.sampled], which defaults to `true`.
+({TraceId traceId, String? parentId, bool? sampled}) lambdaHeaderSnapshot(
+    LambdaTraceCapture capture) {
+  final header = capture._slot.value;
+  return (
+    traceId: TraceId.tryParse(header) ?? TraceId.generate(),
+    parentId: validParentId(header),
+    sampled: TraceId.parseSampled(header),
+  );
+}
+
+/// Internal, hidden from the package barrel: returns `true` the first time it
+/// is called for [capture] and `false` afterwards, so the missing-context
+/// diagnostic is reported at most once per capture instance.
+bool claimMissingContextReport(LambdaTraceCapture capture) {
+  if (capture._missingContextReported) return false;
+  capture._missingContextReported = true;
+  return true;
 }
 
 /// Wraps an inner [http.Client], sniffing the `lambda-runtime-trace-id`

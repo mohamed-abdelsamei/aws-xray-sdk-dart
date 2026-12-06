@@ -134,7 +134,7 @@ void main() {
       expect(sender.packets, hasLength(1));
     });
 
-    test('onSendError fires when the lambda packet send fails (M1)', () async {
+    test('onSendError fires when the lambda packet send fails', () async {
       Object? captured;
       final t = XRayTracer(
         serviceName: 'lambda-svc',

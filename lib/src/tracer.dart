@@ -17,17 +17,27 @@ import 'context/trace_scope.dart';
 export 'context/trace_scope.dart' show TraceContext;
 
 /// Internal dispatcher, hidden from the package barrel: delivers a diagnostic
-/// to [tracer]'s `onDiagnostic` hook, if any. Never throws; a diagnostic
-/// raised while the hook is already running is ignored.
+/// to the `onDiagnostic` hook of the tracer that owns the active trace (the
+/// one whose `run` / `runLambda` opened the current zone), or to [tracer]'s
+/// hook outside any trace. The trace owner wins even when that tracer has no
+/// `onDiagnostic` hook (the diagnostic is then dropped; there is no fallback
+/// to [tracer]). A client pinned to another tracer therefore reports through
+/// the trace it is called in. Work scheduled inside a trace (a `Timer`, an
+/// un-awaited future) that runs after the trace ended keeps the trace's zone
+/// and still reports to its owner. Never throws; a diagnostic raised while
+/// the hook is already running is ignored.
 void reportDiagnostic(
   XRayTracer tracer,
   String code,
   String message, {
   Object? error,
   StackTrace? stackTrace,
-}) =>
-    deliverDiagnostic(tracer.onDiagnostic, code, message,
-        error: error, stackTrace: stackTrace);
+}) {
+  final owner = Zone.current[_ownerKey];
+  final target = owner is XRayTracer ? owner : tracer;
+  deliverDiagnostic(target.onDiagnostic, code, message,
+      error: error, stackTrace: stackTrace);
+}
 
 // Zone key for the active segment.
 final _zoneKey = #_xraySegment;
@@ -38,11 +48,18 @@ final _stateKey = #_xrayState;
 // Zone key for the current open scope (the root, or a captureAsync child).
 final _currentScopeKey = #_xrayCurrentScope;
 
+// Zone key for the tracer whose run() / runLambda() opened the trace.
+final _ownerKey = #_xrayOwner;
+
 // Zone key for the sampling decision made at run() entry.
 final _sampledKey = #_xraySampled;
 
 // Zone key for the [_SendReport] of the segment send in progress.
 final _sendReportKey = #_xraySendReport;
+
+// Zone key for the error a test forces at finalization (see
+// [runWithFinalizationFaultForTesting]).
+final _finalizationFaultKey = #_xrayFinalizationFault;
 
 /// One segment send's failure report: forwards the first error to the
 /// tracer's `onSendError` and ignores the rest (at most once per send).
@@ -71,6 +88,7 @@ XRayTracer newTracerWithUdpSeamsForTesting({
   void Function(Segment segment)? onSampledDrop,
   void Function(Segment segment, Object error)? onSendError,
   void Function(XRayDiagnostic diagnostic)? onDiagnostic,
+  bool trustUpstreamSampling = true,
   Future<InternetAddress> Function(String host)? resolver,
   Future<RawDatagramSocket> Function(InternetAddressType family)? socketFactory,
 }) =>
@@ -84,9 +102,21 @@ XRayTracer newTracerWithUdpSeamsForTesting({
       onSampledDrop: onSampledDrop,
       onSendError: onSendError,
       onDiagnostic: onDiagnostic,
+      trustUpstreamSampling: trustUpstreamSampling,
       resolver: resolver,
       socketFactory: socketFactory,
     );
+
+/// Internal test seam, hidden from the package barrel: runs [body] so that
+/// every `run` / `runLambda` started inside it throws [fault] during
+/// finalization (after the undrained-span sweep, before the segment is built
+/// and sent). No public input can make finalization throw, so this is the only
+/// way to exercise that path.
+Future<T> runWithFinalizationFaultForTesting<T>(
+  Object fault,
+  Future<T> Function() body,
+) =>
+    runZoned(body, zoneValues: {_finalizationFaultKey: fault});
 
 /// What to do when a subsegment is recorded but there is no active trace in
 /// the current zone to attach it to (the data would otherwise be dropped).
@@ -131,6 +161,16 @@ bool get isDefaultTracerConfigured => _defaultTracer != null;
 /// ```dart
 /// final tracer = XRayTracer(serviceName: 'order-service');
 /// ```
+///
+/// One tracer per process is the supported setup. The trace context lives in
+/// the [Zone], not in the tracer, so instrumentation called inside a trace
+/// records into that trace, and any diagnostic it raises goes to the
+/// `onDiagnostic` hook of the tracer that opened it, even when the
+/// instrumentation was built with a different tracer and even when that
+/// tracer has no `onDiagnostic` hook. Work scheduled inside a trace (for
+/// example a `Timer`) that runs after the trace ended still reports to that
+/// trace's tracer, because it keeps the trace's zone. Outside any trace,
+/// diagnostics go to the instrumentation's own tracer.
 final class XRayTracer {
   XRayTracer({
     required String serviceName,
@@ -142,6 +182,7 @@ final class XRayTracer {
     void Function(Segment segment)? onSampledDrop,
     void Function(Segment segment, Object error)? onSendError,
     void Function(XRayDiagnostic diagnostic)? onDiagnostic,
+    bool trustUpstreamSampling = true,
   }) : this._(
           serviceName: serviceName,
           sender: sender,
@@ -152,6 +193,7 @@ final class XRayTracer {
           onSampledDrop: onSampledDrop,
           onSendError: onSendError,
           onDiagnostic: onDiagnostic,
+          trustUpstreamSampling: trustUpstreamSampling,
         );
 
   /// The single real-tracer constructor. [resolver] / [socketFactory] are
@@ -167,6 +209,7 @@ final class XRayTracer {
     required this.onSampledDrop,
     required this.onSendError,
     required this.onDiagnostic,
+    required this.trustUpstreamSampling,
     Future<InternetAddress> Function(String host)? resolver,
     Future<RawDatagramSocket> Function(InternetAddressType family)?
         socketFactory,
@@ -193,9 +236,30 @@ final class XRayTracer {
         _failOpen = false,
         onSampledDrop = null,
         onSendError = null,
-        onDiagnostic = null;
+        onDiagnostic = null,
+        // Never adopt an upstream Sampled=1: this tracer emits nothing, so it
+        // must not advertise a sampled hop downstream.
+        trustUpstreamSampling = false;
 
   final String serviceName;
+
+  /// Whether [trace] and `handleTraced` adopt the `Sampled=` decision carried
+  /// by an incoming `X-Amzn-Trace-Id` header (default `true`, matching the
+  /// official AWS X-Ray SDKs).
+  ///
+  /// When `true`, `Sampled=1` / `Sampled=0` is used as-is and the sampling
+  /// strategy is not consulted; it runs only when the flag is `?`, missing,
+  /// unrecognised, or there is no header. A header with an invalid `Root=`
+  /// still starts a fresh trace, but its `Sampled=` decision is kept.
+  ///
+  /// Set it to `false` on public-facing services that receive headers from
+  /// untrusted clients — anything behind an internet-facing ALB (which passes
+  /// a client's `Sampled=` through unchanged) or an API Gateway REST API with
+  /// tracing disabled — so a caller cannot force every request to be traced.
+  /// With `false`, `Root=` / `Parent=` linkage is still applied and the local
+  /// sampling strategy decides. It does not affect [runLambda], whose decision
+  /// comes from the Lambda runtime, nor an explicit `run(sampled:)`.
+  final bool trustUpstreamSampling;
 
   /// Called when a segment is dropped because the trace was **not sampled**
   /// (an intentional drop). Lets callers distinguish this from a transport
@@ -206,7 +270,10 @@ final class XRayTracer {
   /// serialization error, or a sender that throws). When the tracer builds its
   /// own [UdpSender] (no `sender` argument), local transport failures it
   /// contains (resolve, bind, datagram send) are reported here too; UDP still
-  /// cannot detect a daemon that is not listening. Fires at most once per
+  /// cannot detect a daemon that is not listening. A sampled trace whose
+  /// finalization fails before the send (sweep or document assembly) is
+  /// reported here too, with the segment as opened (for [runLambda], its
+  /// virtual segment). Fires at most once per
   /// send. The error is still swallowed so tracing never faults the app; this
   /// is the observability hook. Must not throw.
   final void Function(Segment segment, Object error)? onSendError;
@@ -245,8 +312,11 @@ final class XRayTracer {
   /// All `await`-ed calls inside [fn] inherit the zone and can call
   /// [currentSegment] to access the active segment.
   ///
-  /// The sampling decision is made **once** at entry using [httpMethod] and
-  /// [urlPath] (both optional, defaulting to `'UNKNOWN'`/`'/'`). It is stored
+  /// The sampling decision is made **once** at entry. A non-null [sampled]
+  /// is used as-is and the sampling strategy is not called (use it to apply a
+  /// decision you already have, such as an upstream `Sampled=` flag). When
+  /// [sampled] is null (the default) the strategy decides, using [httpMethod]
+  /// and [urlPath] (defaulting to `'UNKNOWN'`/`'/'`). The decision is stored
   /// in the zone so that every downstream subsegment header injection uses the
   /// same decision, and `closeSegment` consults it rather than re-evaluating.
   ///
@@ -256,17 +326,19 @@ final class XRayTracer {
     Future<T> Function() fn, {
     String httpMethod = 'UNKNOWN',
     String urlPath = '/',
+    bool? sampled,
   }) {
-    final sampled = _sampling.shouldSample(SamplingRequest(
-      serviceName: serviceName,
-      httpMethod: httpMethod,
-      urlPath: urlPath,
-    ));
+    final decision = sampled ??
+        _sampling.shouldSample(SamplingRequest(
+          serviceName: serviceName,
+          httpMethod: httpMethod,
+          urlPath: urlPath,
+        ));
 
     return _runZoned(
       segment,
       fn,
-      sampled: sampled,
+      sampled: decision,
       onComplete: (root) async {
         final closed = root.applyToSegment(segment);
         // A recorded response status (set by the server middleware) flags the
@@ -288,10 +360,20 @@ final class XRayTracer {
   /// To **continue an upstream distributed trace**, pass the incoming
   /// `X-Amzn-Trace-Id` header as [traceHeader]: its `Root=` becomes this
   /// segment's trace id and its `Parent=` the parent id, linking this service
-  /// into the caller's trace. The local sampling strategy remains authoritative
-  /// (matching `handleTraced`); an unparseable or absent header starts a fresh
-  /// trace. [httpMethod] and [urlPath] feed the sampling decision, and [user]
-  /// is recorded on the segment.
+  /// into the caller's trace. An unparseable or absent `Root=` starts a fresh
+  /// trace.
+  ///
+  /// When [trustUpstreamSampling] is `true` (the default), the header's
+  /// `Sampled=1` / `Sampled=0` decision is used as-is (even with an invalid
+  /// `Root=`) and the sampling strategy is skipped; for `Sampled=?`, a missing
+  /// or unrecognised flag, or no header, the strategy decides using
+  /// [httpMethod] and [urlPath]. Public-facing services should construct the
+  /// tracer with `trustUpstreamSampling: false` (see that field). [user] is
+  /// recorded on the segment.
+  ///
+  /// There is no response here, so the decision is not echoed back to the
+  /// caller (`handleTraced` does that for `Sampled=?`). To echo it yourself,
+  /// read [isSampled] inside [fn] and build the response header from it.
   ///
   /// ```dart
   /// final result = await tracer.trace('checkout', () async {
@@ -308,6 +390,9 @@ final class XRayTracer {
     String? user,
   }) {
     final upstream = traceHeader == null ? null : TraceId.tryParse(traceHeader);
+    final upstreamSampled = trustUpstreamSampling && traceHeader != null
+        ? TraceId.parseSampled(traceHeader)
+        : null;
     final segment = Segment.begin(
       name: name,
       traceId: upstream ?? TraceId.generate(),
@@ -319,6 +404,7 @@ final class XRayTracer {
       () async => await fn(),
       httpMethod: httpMethod,
       urlPath: urlPath,
+      sampled: upstreamSampled,
     );
   }
 
@@ -402,6 +488,11 @@ final class XRayTracer {
   /// [fn], then calls [onComplete] with the root scope in a `finally` block so
   /// the span is always closed and delivered. An uncaught error from [fn] is
   /// recorded as a fault on the root before it propagates.
+  ///
+  /// After finalization the root is marked closed even if [onComplete] never
+  /// serialized it (an unsampled [runLambda], or a failure before assembly);
+  /// otherwise it would stay open and later writes would be silently kept
+  /// instead of dropped and reported as `late_write`.
   Future<T> _runZoned<T>(
     Segment segment,
     Future<T> Function() fn, {
@@ -414,7 +505,11 @@ final class XRayTracer {
       namespace: segment.namespace ?? 'local',
       startTime: segment.startTime,
     );
-    final state = TraceState(root);
+    final state = TraceState(
+      root,
+      onLateWrite: (message) =>
+          deliverDiagnostic(onDiagnostic, 'late_write', message),
+    );
     return runZoned(
       () async {
         try {
@@ -423,21 +518,30 @@ final class XRayTracer {
           root.recordUncaught(e);
           rethrow;
         } finally {
-          // Transport containment: a Sender (or scope-serialization) failure
-          // during finalization must never fault or mask the traced operation.
-          // A throw from this `finally` would supersede fn's return value or its
-          // original exception, so it is swallowed here. The tracer contains
-          // silently; per-Sender observability (e.g. UdpSender.onError) is each
-          // sender's concern.
+          // Finalization must never fault or mask the traced operation: a
+          // throw from this `finally` would supersede fn's return value or its
+          // original exception, so nothing escapes it. Anything caught
+          // below happened before the send (sweep, segment or subsegment
+          // assembly), because closeSegment and `_sendReported` contain and
+          // report their own send and encode failures (neither rethrows). A sampled trace is lost in that case, so
+          // it is reported to onSendError once; an unsampled one would have
+          // been dropped anyway and is not.
           try {
             // Close any span whose body stream was never drained (so its
             // close never fired) and attach it to its parent before
             // serialization — otherwise it would be silently dropped. Runs
             // inside this containment so a sweep throw can never escape.
             state.sweep();
+            final fault = Zone.current[_finalizationFaultKey];
+            if (fault != null) throw fault;
             await onComplete(root);
-          } catch (_) {
-            // Intentionally ignored — tracing must never break the application.
+          } catch (e) {
+            if (sampled) _SendReport(segment, onSendError).notify(e);
+          } finally {
+            // The trace is over even when its document was never built
+            // (unsampled Lambda, or a failure before assembly), so any later
+            // write is dropped and reported as late.
+            root.markClosed();
           }
         }
       },
@@ -446,6 +550,7 @@ final class XRayTracer {
         _stateKey: state,
         _currentScopeKey: root,
         _sampledKey: sampled,
+        _ownerKey: this,
       },
     );
   }
@@ -598,9 +703,10 @@ final class XRayTracer {
     final sub = Subsegment.begin(name: name, namespace: namespace);
     final state = Zone.current[_stateKey] as TraceState?;
     final parent = _currentScope;
-    if (state != null && parent != null) {
-      state.closedIds.remove(sub.id);
-      state.pending[sub.id] = (parent: parent, sub: sub);
+    // A begin under an already-closed scope is not registered (it would never
+    // be swept); its end still attaches to that scope and reports a late write.
+    if (state != null && parent != null && !parent.isClosed) {
+      state.register(sub, parent);
     }
     return sub;
   }
@@ -614,11 +720,7 @@ final class XRayTracer {
   /// client knew rather than the bare open subsegment. If [sub] is no longer
   /// pending (already attached, or no active trace) this is a no-op.
   void updatePending(Subsegment sub) {
-    final state = Zone.current[_stateKey] as TraceState?;
-    final entry = state?.pending[sub.id];
-    if (state != null && entry != null) {
-      state.pending[sub.id] = (parent: entry.parent, sub: sub);
-    }
+    (Zone.current[_stateKey] as TraceState?)?.refresh(sub);
   }
 
   /// Closes [sub] and attaches it to its parent scope.
@@ -634,11 +736,7 @@ final class XRayTracer {
       _handleContextMissing();
       return;
     }
-    if (state.closedIds.contains(sub.id)) return;
-    final parent =
-        state.pending.remove(sub.id)?.parent ?? _currentScope ?? state.root;
-    parent.addChild(sub);
-    state.closedIds.add(sub.id);
+    state.attach(sub, fallback: _currentScope);
   }
 
   /// Records HTTP request/response data on the **root segment** of the current

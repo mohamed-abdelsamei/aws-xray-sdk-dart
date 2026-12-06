@@ -292,7 +292,9 @@ parent workspace (one level up from this package, not tracked in the SDK repo).
   unreleased pubspec version is used as-is; an already-tagged one is
   auto-incremented by the chosen bump level (patch default) and written back.
   Generates a `## X.Y.Z` CHANGELOG section from commit subjects when none is
-  hand-written. If pubspec/CHANGELOG changed, it commits them as
+  hand-written. It also rewrites the `SECURITY.md` supported-versions table to
+  the release's `MAJOR.MINOR.x` line (skipped for pre-releases). If any of
+  those files changed, it commits them as
   `chore(release): X.Y.Z` on a `release/vX.Y.Z` branch through the GraphQL
   `createCommitOnBranch` API (so GitHub signs the commit), opens a PR, and
   stops. Once that PR is merged, a second run finds nothing to change, pushes
@@ -339,7 +341,7 @@ publish, dispatch **Publish to pub.dev** on the existing tag.
 - Release tags come only from the manual **Release** workflow (or a hand-pushed `git tag`); nothing tags or publishes on merges to `main`.
 - PR titles and commits are Conventional Commits with a **lowercase subject** (enforced by `commitlint.yml`); use `fix!:` / `feat!:` only for breaking API or contract changes (behaviour changes that are not breaking get a plain `fix:`/`feat:` and a CHANGELOG note).
 - `feat` / `fix` / `perf` / breaking changes get a `CHANGELOG.md` entry under a `## X.Y.Z` heading — never `## Unreleased`, which the release workflow does not recognise.
-- Don't bump `pubspec.yaml`'s version; the Release workflow does it.
+- Don't bump `pubspec.yaml`'s version or edit the version rows in `SECURITY.md`; the Release workflow does both.
 - Keep the docs and examples in step with the code. When a change alters public API, observable behaviour, a default, or a documented limit, update in the same PR: the matching sections of `README.md` and `doc/` (behaviour contracts, limits, package layout), the dartdoc on the changed API, and `example/` (edit an example that the change makes wrong; add a runnable one, listed in `example/README.md`, for a new public feature). Run any example you add or change. If a change needs none of this, say so in the PR description. Don't document internal-only changes.
 
 ---

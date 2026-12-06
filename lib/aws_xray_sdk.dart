@@ -25,7 +25,11 @@ library;
 // Core
 export 'src/diagnostic.dart'
     hide createDiagnostic, deliverDiagnostic, safeNotify;
-export 'src/tracer.dart' hide newTracerWithUdpSeamsForTesting, reportDiagnostic;
+export 'src/tracer.dart'
+    hide
+        newTracerWithUdpSeamsForTesting,
+        reportDiagnostic,
+        runWithFinalizationFaultForTesting;
 export 'src/xray.dart';
 
 // Models
@@ -63,4 +67,5 @@ export 'src/http/xray_base_client.dart';
 export 'src/http/xray_server_middleware.dart';
 
 // Lambda trace-header capture
-export 'src/lambda/lambda_trace_capture.dart';
+export 'src/lambda/lambda_trace_capture.dart'
+    hide lambdaHeaderSnapshot, claimMissingContextReport;

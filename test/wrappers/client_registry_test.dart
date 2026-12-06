@@ -26,11 +26,56 @@ SmithyResponseAdapter<Object> _noopResponseAdapter(Object res) => (
       errorCode: null,
     );
 
+// A stub client that carries its send function, so a rebuild can wrap it.
+class _SendClient {
+  const _SendClient(this.send);
+  final Future<Object> Function(Object) send;
+}
+
+void _registerSendClient(String operationName) =>
+    XRay.registerClient<_SendClient>(
+      requestAdapter: (req) => (
+        operationName: operationName,
+        method: 'POST',
+        url: 'https://example.com',
+        body: const {},
+        withTraceHeader: (r, h) => r,
+      ),
+      responseAdapter: _noopResponseAdapter,
+      rebuild: (client, wrapSend) => _SendClient(wrapSend(client.send)),
+    );
+
 void main() {
   group('ClientRegistry', () {
     tearDown(() {
       // Clean up registrations added during tests.
       clientRegistry.remove(_StubClient);
+      clientRegistry.remove(_SendClient);
+    });
+
+    test('the last registration wins; already-wrapped clients keep theirs',
+        () async {
+      final sender = InMemorySender();
+      final tracer = XRayTracer(
+        serviceName: 'svc',
+        sender: sender,
+        sampling: FixedRateSampler(1.0),
+      );
+      final raw = _SendClient((req) async => req);
+
+      _registerSendClient('Old');
+      final before = XRay.fromClient(raw, tracer: tracer);
+      _registerSendClient('New');
+      final after = XRay.fromClient(raw, tracer: tracer);
+
+      await tracer.trace('op', () async {
+        await before.send('a');
+        await after.send('b');
+      });
+
+      final names =
+          sender.segments.single.subsegments.map((s) => s.name).toList();
+      expect(names, ['Old', 'New']);
     });
 
     test('registerClient stores a descriptor for the type', () {

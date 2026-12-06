@@ -21,8 +21,8 @@ sender:
   `server_middleware`, `diagnostics_example`) — fires to `127.0.0.1:2000`. With no daemon listening the
   datagram is silently dropped, so the program still exits cleanly; start the
   daemon below to actually see the traces.
-- **`InMemorySender`** (`aws_sdk_tracing`) — captures segments so the example can
-  print the subsegments it produced.
+- **`InMemorySender`** (`aws_sdk_tracing`, `upstream_sampling`) — captures
+  segments so the example can print what it produced.
 
 Start a local daemon to receive the `UdpSender` traces:
 
@@ -230,6 +230,19 @@ segment goes to the default `UdpSender`, which is fire-and-forget.
 
 ```bash
 dart run example/diagnostics_example.dart
+```
+
+### 11. [upstream_sampling.dart](upstream_sampling.dart)
+
+Continuing a caller's trace with `traceHeader:` and honoring its decision: an
+incoming `Sampled=1` or `Sampled=0` is used as-is, and the local sampler runs
+only for `Sampled=?` or no flag. The example uses a sampler that never samples,
+so the one emitted segment is visibly there because the caller asked for it.
+It then shows the public-facing opt-out (`trustUpstreamSampling: false`: same
+linkage, local sampler decides) and the per-call `run(sampled:)` override.
+
+```bash
+dart run example/upstream_sampling.dart
 ```
 
 ---

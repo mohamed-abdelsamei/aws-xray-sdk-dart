@@ -144,7 +144,7 @@ void main() {
       expect(() => strictTracer.endSubsegment(sub), throwsStateError);
     });
 
-    test('contextMissingPolicy is mutable at runtime (M4)', () {
+    test('contextMissingPolicy is mutable at runtime', () {
       final t = XRayTracer(
         serviceName: 'test-svc',
         sender: sender,
@@ -677,7 +677,7 @@ void main() {
     });
   });
 
-  group('XRayTracer — drop observability (M1)', () {
+  group('XRayTracer — drop observability', () {
     test('onSampledDrop fires for an unsampled trace, onSendError does not',
         () async {
       Segment? dropped;

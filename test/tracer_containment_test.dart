@@ -137,28 +137,53 @@ void main() {
   });
 
   group('Tracer transport containment — serialization failures', () {
-    // A non-JSON-encodable annotation value makes serialization throw during
-    // finalization — for runLambda this is inside encodeSubsegmentDoc, upstream
-    // of the sender; for run it is inside the sender's encode step. Both must be
-    // contained.
-    test('run(): a finalization serialization failure is contained', () async {
-      final tracer = tracerWith(_CountingSender());
+    // A cyclic metadata map makes JSON serialization throw during
+    // finalization — for runLambda inside encodeSubsegmentDocs, upstream of
+    // the sender; for run inside the sender's encode step. Both must be
+    // contained and reported once.
+    Map<String, Object> cyclic() {
+      final m = <String, Object>{};
+      m['self'] = m;
+      return m;
+    }
+
+    test(
+        'run(): a cyclic-metadata serialization throw is contained and '
+        'reported once', () async {
+      final errors = <Object>[];
+      final tracer = XRayTracer(
+        serviceName: 'svc',
+        sender: _CountingSender(),
+        sampling: FixedRateSampler(1.0),
+        onSendError: (_, e) => errors.add(e),
+      );
       final result = await tracer.run(tracer.beginSegment(), () async {
-        tracer.addMetadata('bad', Object()); // not JSON-encodable
+        tracer.addMetadata('loop', cyclic());
         return 'ok';
       });
       expect(result, 'ok');
+      expect(errors, hasLength(1));
     });
 
-    test('runLambda(): an encode failure upstream of the sender is contained',
-        () async {
-      final tracer = tracerWith(_PacketSender());
+    test(
+        'runLambda(): a cyclic-metadata encode throw upstream of the sender '
+        'is contained and reported once', () async {
+      final errors = <Object>[];
+      final sender = _PacketSender();
+      final tracer = XRayTracer(
+        serviceName: 'svc',
+        sender: sender,
+        sampling: FixedRateSampler(1.0),
+        onSendError: (_, e) => errors.add(e),
+      );
       final result =
           await tracer.runLambda(traceId, parentId, 'handler', () async {
-        tracer.addMetadata('bad', Object()); // not JSON-encodable
+        tracer.addMetadata('loop', cyclic());
         return 'ok';
       });
       expect(result, 'ok');
+      expect(errors, hasLength(1));
+      expect(sender.packets, isEmpty);
     });
   });
 }

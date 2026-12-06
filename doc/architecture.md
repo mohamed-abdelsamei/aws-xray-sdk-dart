@@ -24,9 +24,14 @@ For exact runtime contracts and edge-case behavior, see
     `fn` (which may return a value or a `Future`) inside the trace zone, closes,
     and sends. Accepts `user:`, `httpMethod:`/`urlPath:` (sampling inputs), and
     `traceHeader:` — the incoming `X-Amzn-Trace-Id`, whose `Root=`/`Parent=`
-    continue the caller's distributed trace (the local sampler stays
-    authoritative; an unparseable header starts a fresh trace).
-  - also exposes `run` (for pre-built segments), `runLambda`, `beginSegment`, `closeSegment`, `beginSubsegment`, `endSubsegment`, and `failSubsegment`.
+    continue the caller's distributed trace and whose `Sampled=1`/`Sampled=0`
+    decides sampling unless the tracer has `trustUpstreamSampling: false`
+    (see [Sampling](#sampling)); an unparseable `Root=` starts a fresh trace.
+  - one tracer per process is the supported setup. The trace context lives in
+    the zone, so instrumentation inside a trace records into it and reports
+    diagnostics to the tracer that opened it (the owner), whichever tracer
+    the instrumentation was built with.
+  - also exposes `run` (for pre-built segments; `sampled:` applies a known decision and skips the sampler), `runLambda`, `beginSegment`, `closeSegment`, `beginSubsegment`, `endSubsegment`, and `failSubsegment`.
   - `captureAsync(name, fn)` runs a block as a **nested** subsegment, and `annotate` / `annotateAll` / `addMetadata` mutate the entity currently being traced.
   - `currentSegment` / `currentTraceId` read the active trace context inside a `trace` / `run` / `runLambda` zone (both `null` outside one); `recordSegmentHttp` attaches HTTP request/response data to the root segment.
 
@@ -36,7 +41,7 @@ For exact runtime contracts and edge-case behavior, see
 
 - `XRay`
   - facade for integration helpers.
-  - `configure({fromEnv, serviceName, sampling, tracer, patchDartIoHttp})` — one-call, **idempotent** setup: parses `AWS_XRAY_DAEMON_ADDRESS` (IPv6-safe) and `AWS_LAMBDA_FUNCTION_NAME`, installs the process-wide default tracer, and patches HTTP. `reset()` returns to the unconfigured state.
+  - `configure({fromEnv, serviceName, sampling, trustUpstreamSampling, onSendError, onSampledDrop, onDiagnostic, tracer, patchDartIoHttp})` — one-call, **idempotent** setup (the tracer options are ignored when a prebuilt `tracer` is passed): parses `AWS_XRAY_DAEMON_ADDRESS` (IPv6-safe) and `AWS_LAMBDA_FUNCTION_NAME`, installs the process-wide default tracer, and patches HTTP. `reset()` returns to the unconfigured state.
   - `tracer` getter/setter — the process-wide default `XRayTracer`; a **no-op** that discards everything until configured, so instrumentation runs unconditionally. `isConfigured` reports whether a real tracer is installed.
   - `trace(name, fn)` / `capture(name, body)` — static facades over the global
     tracer's `trace` / `captureAsync`, so after `configure()` the full trace
@@ -46,8 +51,8 @@ For exact runtime contracts and edge-case behavior, see
   - `patchHttp(tracer)` and `unpatchHttp()` for global `dart:io` HTTP patching.
   - `untracedHttpClient()` to build an unwrapped transport when tracing should be avoided.
   - `httpClientFor(tracer)` / `aws()` to wrap a `package:http` client (for `aws_client` / `aws_*_api`); `aws()` uses the global default tracer.
-  - `runLambdaInvocation(capture, name, fn, {tracer})` — runs one Lambda invocation, parenting under the function facade when a header was captured or starting a fresh segment otherwise. `fn` may return a value or a `Future`; pass `tracer:` to pin an instance instead of the global.
-  - `registerClient` / `fromClient` for Smithy AWS SDK client wrapping.
+  - `runLambdaInvocation(capture, name, fn, {tracer})` — runs one Lambda invocation, parenting under the function facade when the captured header has a valid parent id, or otherwise reporting `lambda_context_missing` (once per capture) and starting a fresh segment under a new trace id. `fn` may return a value or a `Future`; pass `tracer:` to pin an instance instead of the global.
+  - `registerClient` / `fromClient` for Smithy AWS SDK client wrapping. Registering a type again replaces the earlier registration for later `fromClient` calls (last registration wins).
 
 - `LambdaTraceCapture`
   - captures the `Lambda-Runtime-Trace-Id` header for custom Lambda runtimes and exposes a parsed `LambdaTraceContext` for `runLambda`.
@@ -140,7 +145,7 @@ For exact runtime contracts and edge-case behavior, see
 - Instead of emitting a top-level segment, it emits an independent subsegment document parented to Lambda's auto-created function segment.
 - `encodeSubsegmentDoc` injects `type: subsegment`, `parent_id`, and `trace_id` required by X-Ray.
 - This avoids competing with the Lambda runtime's root segment and preserves trace linkage.
-- `LambdaTraceCapture` captures the `Lambda-Runtime-Trace-Id` header (the authoritative trace id for Lambda's auto-created segment) by overriding the global `package:http` client for a zone via `http.runWithClient`. Its `context()` returns a parsed `LambdaTraceContext` (`traceId`, `parentId`, `sampled`) to pass to `runLambda` — a capture path that needs no runtime fork. The runtime-specific handler glue stays with the caller, since it depends on the chosen runtime package. **Do not** use the `_X_AMZN_TRACE_ID` env var (it carries the incoming request's trace, breaking parent→child linkage).
+- `LambdaTraceCapture` captures the `Lambda-Runtime-Trace-Id` header (which carries the trace id of Lambda's auto-created segment) by overriding the global `package:http` client for a zone via `http.runWithClient`. Its `context()` returns a parsed `LambdaTraceContext` (`traceId`, `parentId`, `sampled`) to pass to `runLambda` — a capture path that needs no runtime fork. The runtime-specific handler glue stays with the caller, since it depends on the chosen runtime package. **Do not** use the `_X_AMZN_TRACE_ID` env var (it carries the incoming request's trace, breaking parent→child linkage).
 
 ## Incoming request tracing
 
@@ -148,15 +153,18 @@ For exact runtime contracts and edge-case behavior, see
 - It extracts `x-amzn-trace-id`, reuses the upstream trace ID and parent ID when present, and runs the handler inside `XRayTracer.run`.
 - It forwards the request method and path into `XRayTracer.run`, so path/method-based sampling rules can match (rather than the `UNKNOWN` / `/` defaults).
 - It records request (`method`, `url`, `traced`) and response (`status`, `content_length`) data on the segment's `http` block via `XRayTracer.recordSegmentHttp`, so the node appears in the X-Ray service map. `url` is the full request URL (`requestedUri`, scheme://host/path) per the X-Ray schema. `content_length` reflects the length the handler declared on the response (absent when unset), not bytes written. When the handler throws before setting a status, the response block is omitted so a faulted segment is not mislabelled with the `dart:io` default `200`.
-- It attempts to set the outgoing trace header on the response for downstream propagation. The sampling decision is read inside the run zone so an unsampled trace is correctly marked `Sampled=0`.
+- It honors the incoming `Sampled=1`/`Sampled=0` unless the tracer has `trustUpstreamSampling: false`; for `Sampled=?`, no flag, or no header the sampler decides.
+- It sets the `x-amzn-trace-id` response header with the decision used (`Sampled=0|1`, answering a caller's `Sampled=?`) at zone entry, before the handler runs, because a handler normally closes the response and headers are then immutable. The decision is read inside the run zone so an unsampled trace is correctly marked `Sampled=0`. A handler that sets its own `x-amzn-trace-id` replaces it.
 
 ## Sampling
 
 - The package defines a pluggable `SamplingStrategy` interface.
 - Default implementation is `FixedRateSampler(0.05)`.
 - A `ReservoirSampler` is also included for more advanced sampling behavior.
-- Sampling is decided once on trace entry (`XRayTracer.trace` delegates to `run`) and stored in the zone, ensuring consistency for all downstream subsegments.
-- The bundled strategies are **local-only**: each isolate decides independently with no call to the X-Ray sampling API, and there is no centralized-rule fallback (the local strategy is authoritative). `ReservoirSampler`'s budget is therefore per isolate. Outside any `run` zone the decision fails open (always sampled).
+- Sampling is decided once on trace entry (`XRayTracer.trace` and `handleTraced` delegate to `run`) and stored in the zone, ensuring consistency for all downstream subsegments.
+- `run(sampled:)` is the single mechanism: a non-null value is used as-is and the strategy is not called; null lets the strategy decide.
+- `trace()` and `handleTraced` pass the incoming header's `Sampled=1`/`Sampled=0` (null for `?`, a missing or unknown flag, or no header) when the tracer's `trustUpstreamSampling` is true (the default, matching the official AWS SDKs). This keeps one decision across a distributed trace. Public-facing services (behind an internet-facing ALB, or an API Gateway REST API without active tracing) should set it to false so clients cannot force tracing; linkage is kept either way. The no-op default tracer never trusts upstream decisions, and the setting does not apply to `runLambda`, whose decision comes from the Lambda runtime.
+- The bundled strategies are **local-only**: each isolate decides independently with no call to the X-Ray sampling API, and there is no centralized-rule fallback. `ReservoirSampler`'s budget is therefore per isolate, and is spent only by requests that arrive without an upstream decision. Outside any `run` zone the decision fails open (always sampled).
 
 ## Runtime entity model
 
@@ -168,6 +176,7 @@ For exact runtime contracts and edge-case behavior, see
   can close undrained HTTP spans once, mark them incomplete, and avoid duplicate
   attachment if a late close arrives later.
 - Because each scope is zone-bound, concurrent `captureAsync` branches (e.g. under `Future.wait`) accumulate independently — no shared "current entity" pointer to corrupt.
+- A scope is marked closed once it is serialized (and the root always at finalization). A later write to it (child, annotation, metadata, error/fault, HTTP data) is dropped and the first one per scope is reported as a `late_write` diagnostic to the trace owner. A late close of a span already swept as incomplete stays silent.
 
 ## Error handling and reliability
 
@@ -181,6 +190,13 @@ For exact runtime contracts and edge-case behavior, see
   `UdpSender` reports local transport errors to `XRayTracer.onSendError` (at
   most once per send); a user-constructed `UdpSender` is silent by default and
   exposes an optional `onError` callback instead.
+- Finalization (sweep, document assembly) never throws into the app. If it
+  fails for a sampled trace, the trace is lost and reported once to
+  `onSendError` with the segment as opened; an unsampled trace is not reported.
+- Contained non-segment problems go to `onDiagnostic` (see
+  [`tracing-behavior.md`](tracing-behavior.md#diagnostics-hook) for the codes).
+  Inside a trace they are delivered to the tracer that owns the trace, stored
+  under its own zone key, even when that tracer has no hook.
 
 ## Supported runtime constraints
 
@@ -196,8 +212,8 @@ Application
    ├─> XRayTracer.trace(name, fn)        (or XRay.trace via the global tracer)
    │      └─ builds the Segment (fresh or continued from traceHeader), then:
    ├─> XRayTracer.run(segment, fn)
-   │      ├─ active zone context
-   │      ├─ sampling decision
+   │      ├─ active zone context (segment, state, scope, sampled, owner)
+   │      ├─ sampling decision (run(sampled:) / upstream Sampled=, else sampler)
    │      ├─ segment close/send
    │      └─ TraceScope tree + pending subsegment registry
    ├─> XRay.patchHttp(tracer)

@@ -8,6 +8,7 @@ import 'http/xray_http_overrides.dart';
 import 'lambda/lambda_trace_capture.dart';
 import 'diagnostic.dart';
 import 'models/segment.dart';
+import 'models/trace_id.dart';
 import 'sampling/sampling_strategy.dart';
 import 'sender/daemon_address.dart';
 import 'sender/daemon_address_warning.dart';
@@ -80,8 +81,12 @@ abstract final class XRay {
   ///
   /// A facade over [XRayTracer.trace]: pass the incoming `X-Amzn-Trace-Id`
   /// header as [traceHeader] to continue an upstream distributed trace, and
-  /// [httpMethod]/[urlPath] to inform the sampling decision. Until [configure]
-  /// runs, the default tracer is a no-op, so this is always safe to call.
+  /// [httpMethod]/[urlPath] to inform the sampling decision. The header's
+  /// `Sampled=` flag is honored unless the tracer was built with
+  /// `trustUpstreamSampling: false` (see [configure]). Until [configure]
+  /// runs, the default tracer is a no-op, so this is always safe to call; the
+  /// no-op never honors an upstream `Sampled=1`, so outbound calls advertise
+  /// `Sampled=0`.
   static Future<T> trace<T>(
     String name,
     FutureOr<T> Function() fn, {
@@ -143,7 +148,12 @@ abstract final class XRay {
   /// environment. [onSendError], [onSampledDrop] and [onDiagnostic] are passed
   /// to the tracer built here (see [XRayTracer] for their contracts); like
   /// [serviceName] and [sampling] they are ignored when [tracer] is supplied.
-  /// Pass [patchDartIoHttp] = false to skip the global HTTP patch.
+  /// [trustUpstreamSampling] (default `true`) controls whether an incoming
+  /// header's `Sampled=` decision is honored (see
+  /// [XRayTracer.trustUpstreamSampling]); set it to `false` on public-facing
+  /// services, such as those behind an internet-facing ALB or an API Gateway
+  /// REST API with tracing disabled. It is also ignored when [tracer] is
+  /// supplied. Pass [patchDartIoHttp] = false to skip the global HTTP patch.
   static XRayTracer configure({
     XRayTracer? tracer,
     String? serviceName,
@@ -151,6 +161,7 @@ abstract final class XRay {
     void Function(Segment segment, Object error)? onSendError,
     void Function(Segment segment)? onSampledDrop,
     void Function(XRayDiagnostic diagnostic)? onDiagnostic,
+    bool trustUpstreamSampling = true,
     bool fromEnv = true,
     bool patchDartIoHttp = true,
   }) {
@@ -175,6 +186,7 @@ abstract final class XRay {
           onSendError: onSendError,
           onSampledDrop: onSampledDrop,
           onDiagnostic: onDiagnostic,
+          trustUpstreamSampling: trustUpstreamSampling,
         );
 
     defaultTracer = built;
@@ -248,7 +260,10 @@ abstract final class XRay {
   /// as an error (429 as a throttle) rather than a fault. Return null when
   /// unknown; a null, sub-400 status, or throwing hook falls back to fault.
   ///
-  /// Call once at application startup, before any [fromClient] call:
+  /// Call once at application startup, before any [fromClient] call. The last
+  /// registration wins: registering [T] again replaces the earlier
+  /// descriptor for later [fromClient] calls; clients already wrapped keep
+  /// the descriptor they were built with.
   /// ```dart
   /// XRay.registerClient<DynamoDbClient>(
   ///   requestAdapter: (req) { final r = req as DdbReq; return (...); },
@@ -348,10 +363,21 @@ abstract final class XRay {
   /// context [capture] sniffed from the runtime's `Lambda-Runtime-Trace-Id`
   /// header.
   ///
-  /// When the captured context carries a parent id, the work is parented under
-  /// Lambda's auto-created `AWS::Lambda::Function` segment via
-  /// [XRayTracer.runLambda]; otherwise (no header captured — e.g. local
-  /// testing) a fresh top-level segment is started via [XRayTracer.run].
+  /// The header is read once per call, so the trace id, parent id and sampled
+  /// flag all come from the same snapshot. When it carries a valid parent id,
+  /// the work is parented under Lambda's auto-created `AWS::Lambda::Function`
+  /// segment via [XRayTracer.runLambda].
+  ///
+  /// Otherwise (no header was captured, or its `Parent=` is malformed) the
+  /// handler cannot be linked to Lambda's segment. Inside a real Lambda this
+  /// usually means the runtime loop is not running inside `capture.run(...)`.
+  /// The tracer's `onDiagnostic` hook then receives a `lambda_context_missing`
+  /// diagnostic (at most once per [capture]; nothing is printed when no hook
+  /// is set), and a fresh top-level segment is started via [XRayTracer.run]
+  /// with a newly generated trace id, never the header's `Root=`, so it does
+  /// not appear as a second top-level segment in Lambda's trace. The header's
+  /// `Sampled=1` / `Sampled=0` flag is honoured; without one the tracer's
+  /// sampling strategy decides.
   ///
   /// Uses the process-wide [XRay.tracer] by default, so [configure] should run
   /// first; pass [tracer] to pin a specific instance instead (e.g. in tests).
@@ -378,22 +404,32 @@ abstract final class XRay {
   }) {
     final t = tracer ?? XRay.tracer;
     Future<T> run() async => await fn();
-    final tc = capture.context();
-    if (tc.parentId != null) {
+    final snap = lambdaHeaderSnapshot(capture);
+    final parentId = snap.parentId;
+    if (parentId != null) {
       return t.runLambda(
-        tc.traceId,
-        tc.parentId!,
+        snap.traceId,
+        parentId,
         functionName,
         run,
-        sampled: tc.sampled,
+        sampled: snap.sampled ?? true,
+      );
+    }
+    if (claimMissingContextReport(capture)) {
+      reportDiagnostic(
+        t,
+        'lambda_context_missing',
+        'runLambdaInvocation found no valid parent id in the captured '
+            'Lambda-Runtime-Trace-Id header; started a fresh top-level '
+            'segment. Run the runtime loop inside LambdaTraceCapture.run.',
       );
     }
     final segment = Segment.begin(
       name: functionName,
-      traceId: tc.traceId,
+      traceId: TraceId.generate(),
       origin: 'AWS::Lambda::Function',
     );
-    return t.run(segment, run);
+    return t.run(segment, run, sampled: snap.sampled);
   }
 
   /// Creates an [HttpClient] that is **not** traced by [patchHttp].
