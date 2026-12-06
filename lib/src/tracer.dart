@@ -71,6 +71,7 @@ XRayTracer newTracerWithUdpSeamsForTesting({
   void Function(Segment segment)? onSampledDrop,
   void Function(Segment segment, Object error)? onSendError,
   void Function(XRayDiagnostic diagnostic)? onDiagnostic,
+  bool trustUpstreamSampling = true,
   Future<InternetAddress> Function(String host)? resolver,
   Future<RawDatagramSocket> Function(InternetAddressType family)? socketFactory,
 }) =>
@@ -84,6 +85,7 @@ XRayTracer newTracerWithUdpSeamsForTesting({
       onSampledDrop: onSampledDrop,
       onSendError: onSendError,
       onDiagnostic: onDiagnostic,
+      trustUpstreamSampling: trustUpstreamSampling,
       resolver: resolver,
       socketFactory: socketFactory,
     );
@@ -142,6 +144,7 @@ final class XRayTracer {
     void Function(Segment segment)? onSampledDrop,
     void Function(Segment segment, Object error)? onSendError,
     void Function(XRayDiagnostic diagnostic)? onDiagnostic,
+    bool trustUpstreamSampling = true,
   }) : this._(
           serviceName: serviceName,
           sender: sender,
@@ -152,6 +155,7 @@ final class XRayTracer {
           onSampledDrop: onSampledDrop,
           onSendError: onSendError,
           onDiagnostic: onDiagnostic,
+          trustUpstreamSampling: trustUpstreamSampling,
         );
 
   /// The single real-tracer constructor. [resolver] / [socketFactory] are
@@ -167,6 +171,7 @@ final class XRayTracer {
     required this.onSampledDrop,
     required this.onSendError,
     required this.onDiagnostic,
+    required this.trustUpstreamSampling,
     Future<InternetAddress> Function(String host)? resolver,
     Future<RawDatagramSocket> Function(InternetAddressType family)?
         socketFactory,
@@ -193,9 +198,30 @@ final class XRayTracer {
         _failOpen = false,
         onSampledDrop = null,
         onSendError = null,
-        onDiagnostic = null;
+        onDiagnostic = null,
+        // Never adopt an upstream Sampled=1: this tracer emits nothing, so it
+        // must not advertise a sampled hop downstream.
+        trustUpstreamSampling = false;
 
   final String serviceName;
+
+  /// Whether [trace] and `handleTraced` adopt the `Sampled=` decision carried
+  /// by an incoming `X-Amzn-Trace-Id` header (default `true`, matching the
+  /// official AWS X-Ray SDKs).
+  ///
+  /// When `true`, `Sampled=1` / `Sampled=0` is used as-is and the sampling
+  /// strategy is not consulted; it runs only when the flag is `?`, missing,
+  /// unrecognised, or there is no header. A header with an invalid `Root=`
+  /// still starts a fresh trace, but its `Sampled=` decision is kept.
+  ///
+  /// Set it to `false` on public-facing services that receive headers from
+  /// untrusted clients — anything behind an internet-facing ALB (which passes
+  /// a client's `Sampled=` through unchanged) or an API Gateway REST API with
+  /// tracing disabled — so a caller cannot force every request to be traced.
+  /// With `false`, `Root=` / `Parent=` linkage is still applied and the local
+  /// sampling strategy decides. It does not affect [runLambda], whose decision
+  /// comes from the Lambda runtime, nor an explicit `run(sampled:)`.
+  final bool trustUpstreamSampling;
 
   /// Called when a segment is dropped because the trace was **not sampled**
   /// (an intentional drop). Lets callers distinguish this from a transport
@@ -245,8 +271,11 @@ final class XRayTracer {
   /// All `await`-ed calls inside [fn] inherit the zone and can call
   /// [currentSegment] to access the active segment.
   ///
-  /// The sampling decision is made **once** at entry using [httpMethod] and
-  /// [urlPath] (both optional, defaulting to `'UNKNOWN'`/`'/'`). It is stored
+  /// The sampling decision is made **once** at entry. A non-null [sampled]
+  /// is used as-is and the sampling strategy is not called (use it to apply a
+  /// decision you already have, such as an upstream `Sampled=` flag). When
+  /// [sampled] is null (the default) the strategy decides, using [httpMethod]
+  /// and [urlPath] (defaulting to `'UNKNOWN'`/`'/'`). The decision is stored
   /// in the zone so that every downstream subsegment header injection uses the
   /// same decision, and `closeSegment` consults it rather than re-evaluating.
   ///
@@ -256,17 +285,19 @@ final class XRayTracer {
     Future<T> Function() fn, {
     String httpMethod = 'UNKNOWN',
     String urlPath = '/',
+    bool? sampled,
   }) {
-    final sampled = _sampling.shouldSample(SamplingRequest(
-      serviceName: serviceName,
-      httpMethod: httpMethod,
-      urlPath: urlPath,
-    ));
+    final decision = sampled ??
+        _sampling.shouldSample(SamplingRequest(
+          serviceName: serviceName,
+          httpMethod: httpMethod,
+          urlPath: urlPath,
+        ));
 
     return _runZoned(
       segment,
       fn,
-      sampled: sampled,
+      sampled: decision,
       onComplete: (root) async {
         final closed = root.applyToSegment(segment);
         // A recorded response status (set by the server middleware) flags the
@@ -288,10 +319,20 @@ final class XRayTracer {
   /// To **continue an upstream distributed trace**, pass the incoming
   /// `X-Amzn-Trace-Id` header as [traceHeader]: its `Root=` becomes this
   /// segment's trace id and its `Parent=` the parent id, linking this service
-  /// into the caller's trace. The local sampling strategy remains authoritative
-  /// (matching `handleTraced`); an unparseable or absent header starts a fresh
-  /// trace. [httpMethod] and [urlPath] feed the sampling decision, and [user]
-  /// is recorded on the segment.
+  /// into the caller's trace. An unparseable or absent `Root=` starts a fresh
+  /// trace.
+  ///
+  /// When [trustUpstreamSampling] is `true` (the default), the header's
+  /// `Sampled=1` / `Sampled=0` decision is used as-is (even with an invalid
+  /// `Root=`) and the sampling strategy is skipped; for `Sampled=?`, a missing
+  /// or unrecognised flag, or no header, the strategy decides using
+  /// [httpMethod] and [urlPath]. Public-facing services should construct the
+  /// tracer with `trustUpstreamSampling: false` (see that field). [user] is
+  /// recorded on the segment.
+  ///
+  /// There is no response here, so the decision is not echoed back to the
+  /// caller (`handleTraced` does that for `Sampled=?`). To echo it yourself,
+  /// read [isSampled] inside [fn] and build the response header from it.
   ///
   /// ```dart
   /// final result = await tracer.trace('checkout', () async {
@@ -308,6 +349,9 @@ final class XRayTracer {
     String? user,
   }) {
     final upstream = traceHeader == null ? null : TraceId.tryParse(traceHeader);
+    final upstreamSampled = trustUpstreamSampling && traceHeader != null
+        ? TraceId.parseSampled(traceHeader)
+        : null;
     final segment = Segment.begin(
       name: name,
       traceId: upstream ?? TraceId.generate(),
@@ -319,6 +363,7 @@ final class XRayTracer {
       () async => await fn(),
       httpMethod: httpMethod,
       urlPath: urlPath,
+      sampled: upstreamSampled,
     );
   }
 

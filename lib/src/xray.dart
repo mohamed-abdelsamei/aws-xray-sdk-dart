@@ -80,8 +80,12 @@ abstract final class XRay {
   ///
   /// A facade over [XRayTracer.trace]: pass the incoming `X-Amzn-Trace-Id`
   /// header as [traceHeader] to continue an upstream distributed trace, and
-  /// [httpMethod]/[urlPath] to inform the sampling decision. Until [configure]
-  /// runs, the default tracer is a no-op, so this is always safe to call.
+  /// [httpMethod]/[urlPath] to inform the sampling decision. The header's
+  /// `Sampled=` flag is honored unless the tracer was built with
+  /// `trustUpstreamSampling: false` (see [configure]). Until [configure]
+  /// runs, the default tracer is a no-op, so this is always safe to call; the
+  /// no-op never honors an upstream `Sampled=1`, so outbound calls advertise
+  /// `Sampled=0`.
   static Future<T> trace<T>(
     String name,
     FutureOr<T> Function() fn, {
@@ -143,7 +147,12 @@ abstract final class XRay {
   /// environment. [onSendError], [onSampledDrop] and [onDiagnostic] are passed
   /// to the tracer built here (see [XRayTracer] for their contracts); like
   /// [serviceName] and [sampling] they are ignored when [tracer] is supplied.
-  /// Pass [patchDartIoHttp] = false to skip the global HTTP patch.
+  /// [trustUpstreamSampling] (default `true`) controls whether an incoming
+  /// header's `Sampled=` decision is honored (see
+  /// [XRayTracer.trustUpstreamSampling]); set it to `false` on public-facing
+  /// services, such as those behind an internet-facing ALB or an API Gateway
+  /// REST API with tracing disabled. It is also ignored when [tracer] is
+  /// supplied. Pass [patchDartIoHttp] = false to skip the global HTTP patch.
   static XRayTracer configure({
     XRayTracer? tracer,
     String? serviceName,
@@ -151,6 +160,7 @@ abstract final class XRay {
     void Function(Segment segment, Object error)? onSendError,
     void Function(Segment segment)? onSampledDrop,
     void Function(XRayDiagnostic diagnostic)? onDiagnostic,
+    bool trustUpstreamSampling = true,
     bool fromEnv = true,
     bool patchDartIoHttp = true,
   }) {
@@ -175,6 +185,7 @@ abstract final class XRay {
           onSendError: onSendError,
           onSampledDrop: onSampledDrop,
           onDiagnostic: onDiagnostic,
+          trustUpstreamSampling: trustUpstreamSampling,
         );
 
     defaultTracer = built;

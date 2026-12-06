@@ -18,6 +18,18 @@ import '../tracer.dart';
 /// response (status, content length) are recorded on the segment's `http`
 /// block for the service map.
 ///
+/// The header's `Sampled=1` / `Sampled=0` decision is honored as-is (even when
+/// `Root=` is invalid and a fresh trace starts) unless [tracer] was built with
+/// `trustUpstreamSampling: false`; for `Sampled=?`, a missing or unrecognised
+/// flag, or no header, the tracer's sampling strategy decides. Public-facing
+/// services (behind an internet-facing ALB, or an API Gateway REST API with
+/// tracing disabled) should opt out so clients cannot force tracing.
+///
+/// The decision actually used is echoed on the response's `x-amzn-trace-id`
+/// header as `Sampled=0|1`, which answers a caller's `Sampled=?`. The header
+/// is set before [handler] runs, so it is present even when the handler
+/// closes the response itself.
+///
 /// Usage with `dart:io` [HttpServer]:
 /// ```dart
 /// server.listen((request) async {
@@ -32,6 +44,9 @@ Future<T> handleTraced<T>(
 }) async {
   final upstreamHeader = request.headers.value('x-amzn-trace-id') ?? '';
   final upstreamTraceId = TraceId.tryParse(upstreamHeader);
+  final upstreamSampled = tracer.trustUpstreamSampling
+      ? TraceId.parseSampled(upstreamHeader)
+      : null;
 
   final segment = Segment.begin(
     name: serviceName ?? tracer.serviceName,
@@ -45,13 +60,28 @@ Future<T> handleTraced<T>(
   return tracer.run(
     segment,
     () async {
+      final response = request.response;
+      // Echo the decision before the handler runs: a normal handler closes
+      // the response, after which headers are immutable. Read isSampled
+      // inside the zone so it reflects the real decision (off-zone the getter
+      // fails open to `true`). A set that throws (e.g. a response already
+      // committed by the caller) is swallowed.
+      try {
+        response.headers.set(
+          'x-amzn-trace-id',
+          buildTraceHeader(
+            traceId: segment.traceId.toString(),
+            segmentId: segment.id,
+            sampled: tracer.isSampled,
+          ),
+        );
+      } catch (_) {}
       var threw = true;
       try {
         final result = await handler();
         threw = false;
         return result;
       } finally {
-        final response = request.response;
         // Record the request and response on the segment so this node appears
         // in the X-Ray service map with method/url/status. `traced: true`
         // marks that the trace header was forwarded downstream.
@@ -81,24 +111,10 @@ Future<T> handleTraced<T>(
                       : null,
                 ),
         ));
-        // Read tracer.isSampled inside the zone so it reflects the real
-        // decision (outside a zone the getter would fail open to `true`,
-        // mislabelling the header as Sampled=1 for unsampled traces).
-        // The response may already have been closed — headers are immutable
-        // and the set throws; we swallow the error.
-        try {
-          response.headers.set(
-            'x-amzn-trace-id',
-            buildTraceHeader(
-              traceId: segment.traceId.toString(),
-              segmentId: segment.id,
-              sampled: tracer.isSampled,
-            ),
-          );
-        } catch (_) {}
       }
     },
     httpMethod: method,
     urlPath: urlPath,
+    sampled: upstreamSampled,
   );
 }
