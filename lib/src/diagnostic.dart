@@ -16,6 +16,11 @@ import 'dart:async';
 ///   captured, or its `Parent=` is malformed), so it started a fresh top-level
 ///   segment instead of parenting under Lambda's segment; reported at most
 ///   once per `LambdaTraceCapture`;
+/// * `late_write` - a write reached a segment or subsegment after it was
+///   already serialized (for example an un-awaited `captureAsync` finishing
+///   after its trace, or a `TraceContext` / `tracer.annotate` used after its
+///   block returned), so it was dropped; reported at most once per entity. A
+///   late close of a span already emitted as incomplete is not reported;
 /// * `node_trimmed` - a single segment or subsegment was too large for one
 ///   UDP datagram even on its own, so its metadata was shortened (or it was
 ///   reduced to a bare node) before sending.

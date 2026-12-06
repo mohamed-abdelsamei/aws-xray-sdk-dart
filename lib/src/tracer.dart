@@ -488,6 +488,11 @@ final class XRayTracer {
   /// [fn], then calls [onComplete] with the root scope in a `finally` block so
   /// the span is always closed and delivered. An uncaught error from [fn] is
   /// recorded as a fault on the root before it propagates.
+  ///
+  /// After finalization the root is marked closed even if [onComplete] never
+  /// serialized it (an unsampled [runLambda], or a failure before assembly);
+  /// otherwise it would stay open and later writes would be silently kept
+  /// instead of dropped and reported as `late_write`.
   Future<T> _runZoned<T>(
     Segment segment,
     Future<T> Function() fn, {
@@ -500,7 +505,11 @@ final class XRayTracer {
       namespace: segment.namespace ?? 'local',
       startTime: segment.startTime,
     );
-    final state = TraceState(root);
+    final state = TraceState(
+      root,
+      onLateWrite: (message) =>
+          deliverDiagnostic(onDiagnostic, 'late_write', message),
+    );
     return runZoned(
       () async {
         try {
@@ -528,6 +537,11 @@ final class XRayTracer {
             await onComplete(root);
           } catch (e) {
             if (sampled) _SendReport(segment, onSendError).notify(e);
+          } finally {
+            // The trace is over even when its document was never built
+            // (unsampled Lambda, or a failure before assembly), so any later
+            // write is dropped and reported as late.
+            root.markClosed();
           }
         }
       },
@@ -689,7 +703,11 @@ final class XRayTracer {
     final sub = Subsegment.begin(name: name, namespace: namespace);
     final state = Zone.current[_stateKey] as TraceState?;
     final parent = _currentScope;
-    if (state != null && parent != null) state.register(sub, parent);
+    // A begin under an already-closed scope is not registered (it would never
+    // be swept); its end still attaches to that scope and reports a late write.
+    if (state != null && parent != null && !parent.isClosed) {
+      state.register(sub, parent);
+    }
     return sub;
   }
 
