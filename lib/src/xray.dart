@@ -260,7 +260,10 @@ abstract final class XRay {
   /// as an error (429 as a throttle) rather than a fault. Return null when
   /// unknown; a null, sub-400 status, or throwing hook falls back to fault.
   ///
-  /// Call once at application startup, before any [fromClient] call:
+  /// Call once at application startup, before any [fromClient] call. The last
+  /// registration wins: registering [T] again replaces the earlier
+  /// descriptor for later [fromClient] calls; clients already wrapped keep
+  /// the descriptor they were built with.
   /// ```dart
   /// XRay.registerClient<DynamoDbClient>(
   ///   requestAdapter: (req) { final r = req as DdbReq; return (...); },

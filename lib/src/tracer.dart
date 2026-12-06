@@ -17,17 +17,27 @@ import 'context/trace_scope.dart';
 export 'context/trace_scope.dart' show TraceContext;
 
 /// Internal dispatcher, hidden from the package barrel: delivers a diagnostic
-/// to [tracer]'s `onDiagnostic` hook, if any. Never throws; a diagnostic
-/// raised while the hook is already running is ignored.
+/// to the `onDiagnostic` hook of the tracer that owns the active trace (the
+/// one whose `run` / `runLambda` opened the current zone), or to [tracer]'s
+/// hook outside any trace. The trace owner wins even when that tracer has no
+/// `onDiagnostic` hook (the diagnostic is then dropped; there is no fallback
+/// to [tracer]). A client pinned to another tracer therefore reports through
+/// the trace it is called in. Work scheduled inside a trace (a `Timer`, an
+/// un-awaited future) that runs after the trace ended keeps the trace's zone
+/// and still reports to its owner. Never throws; a diagnostic raised while
+/// the hook is already running is ignored.
 void reportDiagnostic(
   XRayTracer tracer,
   String code,
   String message, {
   Object? error,
   StackTrace? stackTrace,
-}) =>
-    deliverDiagnostic(tracer.onDiagnostic, code, message,
-        error: error, stackTrace: stackTrace);
+}) {
+  final owner = Zone.current[_ownerKey];
+  final target = owner is XRayTracer ? owner : tracer;
+  deliverDiagnostic(target.onDiagnostic, code, message,
+      error: error, stackTrace: stackTrace);
+}
 
 // Zone key for the active segment.
 final _zoneKey = #_xraySegment;
@@ -37,6 +47,9 @@ final _stateKey = #_xrayState;
 
 // Zone key for the current open scope (the root, or a captureAsync child).
 final _currentScopeKey = #_xrayCurrentScope;
+
+// Zone key for the tracer whose run() / runLambda() opened the trace.
+final _ownerKey = #_xrayOwner;
 
 // Zone key for the sampling decision made at run() entry.
 final _sampledKey = #_xraySampled;
@@ -148,6 +161,16 @@ bool get isDefaultTracerConfigured => _defaultTracer != null;
 /// ```dart
 /// final tracer = XRayTracer(serviceName: 'order-service');
 /// ```
+///
+/// One tracer per process is the supported setup. The trace context lives in
+/// the [Zone], not in the tracer, so instrumentation called inside a trace
+/// records into that trace, and any diagnostic it raises goes to the
+/// `onDiagnostic` hook of the tracer that opened it, even when the
+/// instrumentation was built with a different tracer and even when that
+/// tracer has no `onDiagnostic` hook. Work scheduled inside a trace (for
+/// example a `Timer`) that runs after the trace ended still reports to that
+/// trace's tracer, because it keeps the trace's zone. Outside any trace,
+/// diagnostics go to the instrumentation's own tracer.
 final class XRayTracer {
   XRayTracer({
     required String serviceName,
@@ -513,6 +536,7 @@ final class XRayTracer {
         _stateKey: state,
         _currentScopeKey: root,
         _sampledKey: sampled,
+        _ownerKey: this,
       },
     );
   }
