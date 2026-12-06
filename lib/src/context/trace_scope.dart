@@ -217,6 +217,31 @@ final class TraceState {
   /// no-op, including a late body-stream close after an incomplete sweep.
   final Set<String> closedIds = {};
 
+  /// Registers the just-begun [sub] as pending under [parent], clearing any
+  /// stale closed marker for its id.
+  void register(Subsegment sub, TraceScope parent) {
+    closedIds.remove(sub.id);
+    pending[sub.id] = (parent: parent, sub: sub);
+  }
+
+  /// Replaces the pending document for [sub] with this enriched copy, keeping
+  /// its parent. A no-op if [sub] is not pending.
+  void refresh(Subsegment sub) {
+    final entry = pending[sub.id];
+    if (entry != null) pending[sub.id] = (parent: entry.parent, sub: sub);
+  }
+
+  /// Attaches the closed [sub] to the parent it was registered under, or to
+  /// [fallback] (then [root]) if it was never registered. Returns `false`
+  /// without attaching if [sub] was already attached or swept.
+  bool attach(Subsegment sub, {TraceScope? fallback}) {
+    if (closedIds.contains(sub.id)) return false;
+    final parent = pending.remove(sub.id)?.parent ?? fallback ?? root;
+    parent.addChild(sub);
+    closedIds.add(sub.id);
+    return true;
+  }
+
   /// Closes and attaches still-open spans before their parent scope is frozen.
   ///
   /// A subsegment whose body stream was never drained (HEAD, 204/304, a

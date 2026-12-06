@@ -598,10 +598,7 @@ final class XRayTracer {
     final sub = Subsegment.begin(name: name, namespace: namespace);
     final state = Zone.current[_stateKey] as TraceState?;
     final parent = _currentScope;
-    if (state != null && parent != null) {
-      state.closedIds.remove(sub.id);
-      state.pending[sub.id] = (parent: parent, sub: sub);
-    }
+    if (state != null && parent != null) state.register(sub, parent);
     return sub;
   }
 
@@ -614,11 +611,7 @@ final class XRayTracer {
   /// client knew rather than the bare open subsegment. If [sub] is no longer
   /// pending (already attached, or no active trace) this is a no-op.
   void updatePending(Subsegment sub) {
-    final state = Zone.current[_stateKey] as TraceState?;
-    final entry = state?.pending[sub.id];
-    if (state != null && entry != null) {
-      state.pending[sub.id] = (parent: entry.parent, sub: sub);
-    }
+    (Zone.current[_stateKey] as TraceState?)?.refresh(sub);
   }
 
   /// Closes [sub] and attaches it to its parent scope.
@@ -634,11 +627,7 @@ final class XRayTracer {
       _handleContextMissing();
       return;
     }
-    if (state.closedIds.contains(sub.id)) return;
-    final parent =
-        state.pending.remove(sub.id)?.parent ?? _currentScope ?? state.root;
-    parent.addChild(sub);
-    state.closedIds.add(sub.id);
+    state.attach(sub, fallback: _currentScope);
   }
 
   /// Records HTTP request/response data on the **root segment** of the current
