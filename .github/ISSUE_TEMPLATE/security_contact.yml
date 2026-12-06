@@ -1,0 +1,20 @@
+name: Security contact request
+description: >-
+  Ask for a private channel to report a vulnerability, when GitHub's private
+  advisory form is not available to you. Do not describe the vulnerability.
+title: "Security contact request"
+labels: [security]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This issue is public.** Do not include any detail of the
+        vulnerability: no description, affected API, version, or
+        reproduction. The maintainer will reply here with a private contact.
+  - type: input
+    id: contact
+    attributes:
+      label: How should we reach you? (optional)
+      description: >-
+        Leave empty to be contacted through this issue. Anything you enter
+        here is public.
