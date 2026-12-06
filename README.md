@@ -51,8 +51,8 @@ invoke — so a slow dependency is obvious at a glance in the X-Ray service map.
 | ☁️ **AWS SDK client wrapping** | Instrument any Smithy-generated client (DynamoDB, S3, KMS, …) via `XRay.fromClient<T>()` |
 | λ **Lambda-native** | `runLambda()` attaches to the auto-created Lambda segment instead of competing with it |
 | 📡 **UDP-first transport** | Fire-and-forget to the X-Ray daemon; reads `AWS_XRAY_DAEMON_ADDRESS` automatically |
-| 🩺 **Diagnostics hook** | `onDiagnostic` reports contained problems (trimmed oversized nodes, throwing client adapters, a bad daemon address) that would otherwise be silent |
-| 🎛️ **Flexible sampling** | Fixed-rate and reservoir samplers; pluggable `SamplingStrategy` interface |
+| 🩺 **Diagnostics hook** | `onDiagnostic` reports contained problems (trimmed oversized nodes, throwing client adapters, a bad daemon address, a missing Lambda trace context, writes after a trace closed) that would otherwise be silent |
+| 🎛️ **Flexible sampling** | Fixed-rate and reservoir samplers; pluggable `SamplingStrategy` interface; honors the caller's `Sampled=` decision (opt-out for public endpoints) |
 | 🔒 **Zone-based context** | Sampling decision and active segment flow across `await` chains with no manual threading |
 | 🧊 **AOT-safe** | Zero `dart:mirrors`; no `build_runner` step — compiles with `dart compile exe` |
 
@@ -106,6 +106,10 @@ await XRay.trace('handle-request', handler,
     httpMethod: 'POST', urlPath: '/checkout');
 ```
 
+The caller's `Sampled=1` / `Sampled=0` decision is kept, so the whole trace is
+either sampled or not. Public-facing services should opt out; see
+[Upstream sampling decisions](#upstream-sampling-decisions).
+
 ### Explicit tracer
 
 Prefer no global state? Construct and hold the tracer yourself — `trace()` is
@@ -120,6 +124,12 @@ Future<void> processOrder(String orderId) =>
       return result;
     });
 ```
+
+Use **one tracer per process**; that is the supported setup. The trace context
+lives in the `Zone`, not the tracer, so instrumentation called inside a trace
+records into that trace and reports diagnostics to the `onDiagnostic` hook of
+the tracer that opened it, even if the instrumentation was built with another
+tracer (see [Diagnostics hook](#diagnostics-hook)).
 
 ---
 
@@ -381,6 +391,10 @@ Registered client namespaces are normalized to X-Ray schema values. Use `aws`
 for AWS service clients and `remote` for other downstream clients; legacy
 `AWS::...` values are treated as `aws`.
 
+Register each client type once at startup. If you register the same type
+again, the last registration wins for later `fromClient` calls; clients
+already wrapped keep the descriptor they were built with.
+
 > See [`example/aws_sdk_tracing.dart`](example/aws_sdk_tracing.dart) for a
 > complete, runnable version with a stub client.
 
@@ -398,13 +412,17 @@ independent **subsegment document** parented to Lambda's auto-created segment.
 final rawHeader = ctx.traceId ?? '';
 final traceId   = TraceId.tryParse(rawHeader) ?? TraceId.generate();
 final parentId  = TraceId.parseParentId(rawHeader);   // 'Parent=' field
-final sampled   = TraceId.parseSampled(rawHeader) ?? true;
+final sampled   = TraceId.parseSampled(rawHeader);  // null when absent or '?'
 
 if (parentId != null) {
-  await tracer.runLambda(traceId, parentId, functionName, fn, sampled: sampled);
+  await tracer.runLambda(traceId, parentId, functionName, fn,
+      sampled: sampled ?? true);
 } else {
-  // Local testing fallback — no Lambda runtime present.
-  await tracer.trace(functionName, fn, traceHeader: rawHeader);
+  // No parent to link to (no header, e.g. local testing). Start a fresh
+  // trace with a NEW id: reusing the header's Root= would add a second
+  // top-level segment to Lambda's trace.
+  final segment = Segment.begin(name: functionName, traceId: TraceId.generate());
+  await tracer.run(segment, fn, sampled: sampled);
 }
 ```
 
@@ -483,7 +501,22 @@ void main() {
 }
 ```
 
-Under the hood, `runLambdaInvocation` is exactly this branch — reach for it
+When the captured header has no valid parent id (nothing was captured, or its
+`Parent=` is malformed), the handler cannot be linked to Lambda's segment.
+Inside a real Lambda this usually means the runtime loop is not running inside
+`capture.run(...)`. `runLambdaInvocation` then:
+
+- reports a `lambda_context_missing` diagnostic to the tracer's `onDiagnostic`
+  hook, at most once per `LambdaTraceCapture` (nothing is printed without a
+  hook);
+- starts a fresh top-level segment under a **new** trace id, never the
+  header's `Root=`, so it does not appear as a second top-level segment in
+  Lambda's trace;
+- keeps the header's `Sampled=1` / `Sampled=0`; without one, the tracer's
+  sampler decides.
+
+Under the hood, `runLambdaInvocation` is roughly this branch (it also reads the
+header only once, so all fields come from the same invocation). Reach for it
 directly only if you need to customize the dispatch:
 
 ```dart
@@ -495,9 +528,15 @@ if (tc.parentId != null) {
     sampled: tc.sampled,
   );
 }
-// No header captured — start a fresh top-level segment.
-final segment = Segment.begin(name: ctx.functionName, traceId: tc.traceId);
-return tracer.run(segment, () async => action(ctx, event));
+// No valid parent: fresh top-level segment, new trace id, header's Sampled=
+// kept (null lets the sampler decide).
+final segment = Segment.begin(
+  name: ctx.functionName,
+  traceId: TraceId.generate(),
+  origin: 'AWS::Lambda::Function',
+);
+return tracer.run(segment, () async => action(ctx, event),
+    sampled: TraceId.parseSampled(capture.rawHeader));
 ```
 
 ### Complete Lambda example
@@ -511,10 +550,13 @@ to `runLambda()`.
 ## Sampling
 
 The sampling decision is made **once** at trace entry (`tracer.trace()` /
-`run()`) and stored in the zone so every downstream header injection uses the
-same `Sampled=1/0` flag. An unsampled trace is still built (so your code runs
-identically) but the segment is never sent to the daemon. Pass `httpMethod` and
-`urlPath` to give the sampler contextual info:
+`run()` / `handleTraced`) and stored in the zone so every downstream header
+injection uses the same `Sampled=1/0` flag. An unsampled trace is still built
+(so your code runs identically) but the segment is never sent to the daemon.
+When the request carries a caller's decision, that decision is used (see
+[Upstream sampling decisions](#upstream-sampling-decisions)); otherwise the
+configured sampler decides. Pass `httpMethod` and `urlPath` to give the
+sampler contextual info:
 
 ```dart
 await tracer.trace('checkout', fn, httpMethod: 'POST', urlPath: '/checkout');
@@ -546,13 +588,66 @@ class MyRuleSampler implements SamplingStrategy {
 Both ignore the `SamplingRequest` fields by default; only a custom
 `SamplingStrategy` reads them.
 
+### Upstream sampling decisions
+
+An incoming `X-Amzn-Trace-Id` header (passed as `traceHeader:` to `trace()`,
+or read by `handleTraced`) can carry the caller's decision. By default the SDK
+follows it, as the official AWS X-Ray SDKs do:
+
+| Incoming flag | Decision |
+|---|---|
+| `Sampled=1` | sampled; the sampler is not called |
+| `Sampled=0` | not sampled; the sampler is not called |
+| `Sampled=?`, missing or unrecognised, or no header | the configured sampler decides |
+
+This keeps one decision across the whole distributed trace. A header whose
+`Root=` is invalid still starts a fresh trace, but its `Sampled=` is kept.
+
+**Answering `Sampled=?`.** `handleTraced` writes the decision it used back on
+the response's `x-amzn-trace-id` header as `Sampled=0` or `Sampled=1`. It sets
+the header before your handler runs, so the echo survives a handler that closes
+the response. If your handler sets its own `x-amzn-trace-id` response header,
+yours replaces it. `trace()` has no response object and cannot echo; if you
+need to, build the header from `tracer.isSampled` inside the traced block.
+
+**Cost.** A service whose callers send `Sampled=1` now emits every such trace
+instead of only the share its local sampler would pick, which raises daemon
+traffic and X-Ray cost. `ReservoirSampler` budgets are spent only on requests
+that arrive without a decision.
+
+**Public-facing services: opt out.** A client can send `Sampled=1` on every
+request to force tracing. If your service receives headers from untrusted
+clients, turn trust off:
+
+```dart
+XRayTracer(serviceName: 'public-api', trustUpstreamSampling: false);
+// or
+XRay.configure(trustUpstreamSampling: false);
+```
+
+`Root=` / `Parent=` linkage still applies; only the sampler's decision counts.
+Treat as public-facing any service behind an **internet-facing Application Load
+Balancer** (it passes a client's `Sampled=` through unchanged) or an **API
+Gateway REST API without active tracing** (it passes the header through when
+its own tracing is off). `XRay.configure` ignores `trustUpstreamSampling` when
+you pass a prebuilt `tracer:`; set it on that tracer instead. The setting does
+not affect Lambda (`runLambda` takes its decision from the Lambda runtime, which
+clients do not control) and the no-op tracer used before `XRay.configure` never
+trusts upstream decisions.
+
+For a single call, `run(segment, fn, sampled: true | false)` applies a decision
+you already have and skips the sampler, whatever the tracer's setting. A
+runnable demo is in
+[`example/upstream_sampling.dart`](example/upstream_sampling.dart).
+
 ### Local-only — no centralized rules (yet)
 
 These samplers are **local**: each isolate decides independently with no
 coordination and **no call to the X-Ray sampling API**. There is no
-centralized-rule fallback — the configured local strategy is always
-authoritative, and `GetSamplingRules` / `GetSamplingTargets` are not consulted
-(centralized sampling is a planned feature, see the Roadmap). Two consequences:
+centralized-rule fallback: when a request carries no upstream decision, the
+configured local strategy decides, and `GetSamplingRules` /
+`GetSamplingTargets` are not consulted (centralized sampling is a planned
+feature, see the Roadmap). Two consequences:
 
 - **Per-isolate reservoir.** `ReservoirSampler`'s budget is per isolate, not per
   service: N isolates each admit up to `reservoirSize` traces/second. Give each
@@ -649,21 +744,39 @@ in any release. Codes in use: `daemon_address_invalid` (`XRay.configure` found a
 `AWS_XRAY_DAEMON_ADDRESS` and fell back to `127.0.0.1:2000`; with no
 `onDiagnostic` it writes one line to `stderr` instead, and an unset or empty
 variable never reports; once per install), `node_trimmed` (a single segment or subsegment
-was too large for one datagram and its metadata was shortened or dropped) and
+was too large for one datagram and its metadata was shortened or dropped),
 `adapter_failed` (an adapter you registered for a Smithy client threw: the
 `requestAdapter`, its `withTraceHeader`, the resource extractor, the
 `responseAdapter` or the `errorStatus` hook; the call itself is unaffected and
 `error` is the object thrown at that step, which is usually your adapter's
-error. An error from the AWS call itself is yours and is never reported).
+error. An error from the AWS call itself is yours and is never reported),
+`lambda_context_missing` (`XRay.runLambdaInvocation` found no valid parent id
+in the captured Lambda header and started a fresh trace; once per
+`LambdaTraceCapture`, see [Lambda integration](#lambda-integration)) and
+`late_write` (a write reached a segment or subsegment after it was already
+serialized, for example an un-awaited `captureAsync` finishing after its
+trace, or a `TraceContext` / `tracer.annotate` used after its block returned;
+the write is dropped and reported once per entity, and a late close of a span
+already emitted as incomplete is not reported).
 `error` is the raw thrown object and is not redacted (unlike the emitted
 segment), so treat it as sensitive if your hook logs it.
+
+**Which tracer hears it.** Inside a trace, a diagnostic goes to the
+`onDiagnostic` hook of the tracer whose `trace()` / `run()` / `runLambda()`
+opened the trace, even if the client that raised it was built with another
+tracer, and even if the owning tracer has no hook (then it is dropped; there is
+no fallback). Work scheduled inside a trace that runs after it ended (a
+`Timer`, an un-awaited future) still reports to that tracer. Outside any trace,
+it goes to the tracer the instrumentation was built with.
 The hook is synchronous: it must not throw and must not be `async`. While
 any tracer's hook is running, diagnostics raised on the same call stack (by any
 tracer) are ignored. A custom sender that encodes outside its send call will not
 report `node_trimmed`. It can fire often, so
 rate-limit inside the callback. It does not receive send failures; those go to
-`onSendError`. `XRay.configure` also accepts `onSendError` and `onSampledDrop`;
-all three are ignored when you pass a prebuilt `tracer:`.
+`onSendError`, which also fires when a sampled trace is lost because its
+finalization failed before the send (with the segment as opened).
+`XRay.configure` also accepts `onSendError` and `onSampledDrop`; all three are
+ignored when you pass a prebuilt `tracer:`.
 
 A runnable version that triggers `node_trimmed` and `adapter_failed` without a
 daemon is in [`example/diagnostics_example.dart`](example/diagnostics_example.dart).
@@ -719,7 +832,8 @@ XRayTracer.trace(name, fn)        builds the Segment (fresh, or continued
        │                          from traceHeader), then delegates to:
        ▼
 XRayTracer.run / runLambda        Zone stores: Segment, TraceState (entity
-       │                          tree + current scope), sampled
+       │                          tree + current scope), sampled, owning
+       │                          tracer
        │
        ├──── captureAsync(name, fn)         (nested; forks a child scope/zone)
        ├──── annotate / addMetadata         (mutate the current scope)

@@ -23,8 +23,11 @@ final class SamplingRequest {
 /// This package ships **local** strategies only ([FixedRateSampler],
 /// [ReservoirSampler]): each isolate decides independently with no coordination
 /// and no call to the X-Ray sampling API. There is no centralized-rule fallback
-/// — when central rules would be desired, none are consulted; the configured
-/// local strategy is always authoritative. (Polling `GetSamplingRules` /
+/// — when central rules would be desired, none are consulted. The strategy
+/// decides only when no decision is supplied: a request whose upstream
+/// `X-Amzn-Trace-Id` carries `Sampled=1` or `Sampled=0` (and a tracer that
+/// trusts upstream sampling), or a `run(sampled:)` call with a non-null value,
+/// skips it. (Polling `GetSamplingRules` /
 /// `GetSamplingTargets` is a planned, not-yet-implemented feature.)
 ///
 /// Implement this interface to plug in custom logic based on the

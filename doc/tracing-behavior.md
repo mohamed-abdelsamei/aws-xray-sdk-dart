@@ -10,20 +10,61 @@ maintainers and users integrating lower-level clients, especially when combining
   - the active `Segment`,
   - one `TraceState` for the trace,
   - the current mutable `TraceScope`,
-  - the sampling decision made at entry.
+  - the sampling decision made at entry,
+  - the tracer that opened the trace (the owner, which receives its
+    diagnostics).
 - `XRayTracer.trace(name, fn)` is a front-end to `run()`: it builds the
   segment, then delegates — so every contract below applies identically.
   Additional contracts specific to `trace()`:
   - `fn` may return `T` or `Future<T>` (`FutureOr`); the result is awaited.
   - `traceHeader:` (an incoming `X-Amzn-Trace-Id` value) continues the
     upstream trace: `Root=` becomes the segment's trace id, `Parent=` its
-    parent id. The **local** sampling strategy still decides (upstream
-    `Sampled=` is not an override — same rule as `handleTraced`).
-  - An absent or unparseable header starts a fresh trace with a generated id
+    parent id, and `Sampled=` the sampling decision (see "Upstream sampling
+    decisions" below; same rule as `handleTraced`).
+  - An absent or unparseable `Root=` starts a fresh trace with a generated id
     and no parent — never an error.
-- Sampling is decided once at `run()` entry from the configured
-  `SamplingStrategy`. Downstream header injection uses the same decision for the
+  - There is no response, so the decision is not echoed to the caller. Read
+    `tracer.isSampled` inside `fn` to build a response header yourself.
+- Sampling is decided once at `run()` entry. A non-null `run(sampled:)` is
+  used as-is and the `SamplingStrategy` is not called; when it is null the
+  strategy decides. Downstream header injection uses the same decision for the
   whole trace.
+
+### Upstream sampling decisions
+
+`trace()` (and `XRay.trace`) and `handleTraced` feed the incoming header's
+flag into `run(sampled:)` when the tracer's `trustUpstreamSampling` is `true`
+(the default, matching the official AWS X-Ray SDKs):
+
+| Incoming header | `run(sampled:)` | Effect |
+|---|---|---|
+| `Sampled=1` | `true` | sampled, strategy not called |
+| `Sampled=0` | `false` | not sampled, strategy not called |
+| `Sampled=?`, flag missing or unrecognised, no header | `null` | strategy decides |
+
+- A header with an invalid `Root=` starts a fresh trace, but its `Sampled=` is
+  still honored.
+- With `trustUpstreamSampling: false` (on `XRayTracer` or `XRay.configure`;
+  the `configure` option is ignored when a prebuilt `tracer:` is passed),
+  `sampled` is always `null`: `Root=` / `Parent=` linkage is kept and the
+  strategy decides. Use it on public-facing services that receive headers
+  from untrusted clients, so a client cannot force every request to be traced.
+  That includes any service behind an internet-facing Application Load
+  Balancer (it passes a client's `Sampled=` through unchanged) and behind an
+  API Gateway REST API without active tracing (it passes the header through
+  when its tracing is off).
+- Honoring `Sampled=1` raises traffic and X-Ray cost for services whose
+  callers sample more than the local strategy would. `ReservoirSampler`
+  budgets are spent only on requests without an upstream decision.
+- The no-op default tracer (before `XRay.configure`) never trusts upstream
+  decisions, so it never advertises `Sampled=1` for segments it will not emit.
+- The setting does not affect `runLambda`, whose decision comes from the
+  Lambda runtime header, nor an explicit `run(sampled:)`.
+- `handleTraced` sets the response `x-amzn-trace-id` header with the decision
+  used (`Sampled=0|1`, which answers a caller's `Sampled=?`) at zone entry,
+  before the handler runs, so it is present even when the handler closes the
+  response. A set that throws (a response already committed by the caller) is
+  swallowed. A handler that sets its own `x-amzn-trace-id` replaces it.
 - Outside a trace zone, `tracer.currentSegment` returns `null` without side
   effects. Auto-instrumented clients pass through untraced when there is no
   active segment.
@@ -38,7 +79,7 @@ maintainers and users integrating lower-level clients, especially when combining
 
 ```mermaid
 flowchart TD
-  A[Application calls XRayTracer.run] --> B[Sampler decides once]
+  A[Application calls XRayTracer.run] --> B[Decide once: given sampled, else sampler]
   B --> C[New Dart Zone]
   C --> D[Active Segment]
   C --> E[TraceState]
@@ -70,6 +111,14 @@ flowchart TD
   `metadata.xray.incomplete = true`.
 - A late body-stream close after an incomplete sweep is ignored, preventing
   duplicate subsegment ids.
+- Each scope is marked closed when it is serialized; the root is always marked
+  closed at finalization, even when no document was built (an unsampled
+  `runLambda`, or a finalization failure). A write that arrives after that
+  (`addChild`, `annotate`, `addMetadata`, `setError`, `setFault`, `setHttp`,
+  for example from an un-awaited `captureAsync` or a `TraceContext` used after
+  its block returned) is dropped, and the first one per scope is reported as a
+  `late_write` diagnostic to the trace owner. The late close of a span that the
+  sweep already emitted as incomplete is not reported.
 
 ```mermaid
 flowchart TD
@@ -300,6 +349,10 @@ instance can reuse the first attempt's `Parent=` id.
 - Missing optional values are omitted from the emitted JSON, never serialized as
   null or empty strings.
 
+Registering the same client type again replaces the earlier descriptor for
+later `fromClient` calls (last registration wins); clients already wrapped keep
+the descriptor they were built with.
+
 `XRay.registerClient(namespace:)` stores only valid X-Ray subsegment namespaces:
 
 - `aws` and `remote` are preserved,
@@ -381,10 +434,21 @@ Read trace context from the Lambda Runtime API's
 stale process-level `_X_AMZN_TRACE_ID` environment variable.
 
 `XRay.runLambdaInvocation(capture, name, fn, {tracer})` packages the standard
-dispatch: it reads `capture.context()` and calls `runLambda` when a `Parent=`
-was captured, or starts a fresh top-level segment (origin
-`AWS::Lambda::Function`) otherwise. `fn` may return a value or a `Future`;
-`tracer:` pins an instance instead of the process-wide default.
+dispatch. It reads the captured header once, so the trace id, parent id and
+sampled flag come from the same snapshot, then:
+
+- with a valid `Parent=` (and `Root=`), calls `runLambda` with the header's
+  `Sampled=` (`true` when absent);
+- otherwise (no header captured, or a malformed `Parent=` or `Root=`) reports
+  a `lambda_context_missing` diagnostic, at most once per `LambdaTraceCapture`
+  instance, and starts a fresh top-level segment (origin
+  `AWS::Lambda::Function`) via `run`, under a newly generated trace id (never
+  the header's `Root=`, which would add a second top-level segment to
+  Lambda's trace). The header's `Sampled=1` / `Sampled=0` is passed as
+  `run(sampled:)`; with no flag the tracer's strategy decides.
+
+`fn` may return a value or a `Future`; `tracer:` pins an instance instead of
+the process-wide default.
 
 ```mermaid
 flowchart TD
@@ -421,6 +485,11 @@ flowchart TD
   fields for independent subsegment documents.
 - Sender failures are contained by `XRayTracer.run`, `runLambda`,
   `closeSegment`, and `close`; tracing must not fault application work.
+- A failure during finalization, before the send (the undrained-span sweep or
+  document assembly), is contained too. For a sampled trace it is reported
+  once to `onSendError` with the segment as opened (for `runLambda`, its
+  virtual segment); an unsampled trace would have been dropped anyway and is
+  not reported.
 - UDP has no delivery acknowledgment. `UdpSender.onError` reports local
   resolve/bind/send failures only, not daemon receipt.
 
@@ -470,6 +539,20 @@ added in any release.
   segment, so a hook that logs it should treat it as sensitive. The call result, or the original error, is unchanged. An
   error thrown by the AWS call itself is the app's and is not reported.
   `XRayBaseClient` enrichment failures are not reported.
+- `lambda_context_missing`: `XRay.runLambdaInvocation` found no valid parent
+  id in the captured `Lambda-Runtime-Trace-Id` header and started a fresh
+  top-level segment (see "Lambda Custom Runtime Contract"). Reported at most
+  once per `LambdaTraceCapture`.
+- `late_write`: a write reached a segment or subsegment after it was
+  serialized and was dropped (see "Subsegment Tree Model"). Reported at most
+  once per entity.
+- Routing: inside a trace, a diagnostic goes to the `onDiagnostic` hook of the
+  tracer whose `run` / `runLambda` opened the trace (the owner), even when the
+  instrumentation was built with another tracer and even when the owner has no
+  hook (the diagnostic is then dropped; there is no fallback). Work scheduled
+  inside a trace that runs after it ended keeps the trace's zone and still
+  reports to the owner. Outside any trace, it goes to the instrumentation's
+  own tracer. One tracer per process is the supported setup.
 - The hook is synchronous and best-effort. A throwing callback is ignored, and
   so is the late failure of an `async` callback (hooks should still be
   synchronous). While any tracer's hook is running, a diagnostic raised on the

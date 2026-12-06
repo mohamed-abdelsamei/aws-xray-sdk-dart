@@ -24,9 +24,10 @@ const _slotKey = #_xrayLambdaTraceHeaderSlot;
 /// [parentId] is the id of Lambda's auto-created `AWS::Lambda::Function`
 /// segment. When it is non-null, pass these fields to
 /// [XRayTracer.runLambda] so the handler span is parented under that facade
-/// segment. When it is null (no trace header captured yet), the only correct
-/// choice is a fresh top-level segment via [XRayTracer.run] — see
-/// [LambdaTraceCapture.context].
+/// segment. When it is null (no trace header captured, or one whose `Parent=`
+/// is missing or malformed), the only correct choice is a fresh top-level
+/// segment with a new trace id via [XRayTracer.run] — see
+/// [LambdaTraceCapture.context]. `XRay.runLambdaInvocation` does this for you.
 final class LambdaTraceContext {
   const LambdaTraceContext({
     required this.traceId,
@@ -59,14 +60,16 @@ final class LambdaTraceContext {
 /// ```dart
 /// final capture = LambdaTraceCapture();
 /// await capture.run(() => invokeAwsLambdaRuntime([
-///   // inside each handler:
+///   // inside each handler (XRay.runLambdaInvocation wraps all of this):
 ///   //   final ctx = capture.context();
 ///   //   if (ctx.parentId != null) {
 ///   //     return tracer.runLambda(ctx.traceId, ctx.parentId!,
 ///   //         runtimeCtx.functionName, fn, sampled: ctx.sampled);
 ///   //   }
+///   //   // No valid parent: start a fresh trace; never reuse the header Root.
 ///   //   return tracer.run(
-///   //       Segment.begin(name: runtimeCtx.functionName, traceId: ctx.traceId,
+///   //       Segment.begin(name: runtimeCtx.functionName,
+///   //           traceId: TraceId.generate(),
 ///   //           origin: 'AWS::Lambda::Function'), fn);
 /// ]));
 /// ```

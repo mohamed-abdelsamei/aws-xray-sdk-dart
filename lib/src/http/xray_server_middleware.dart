@@ -28,7 +28,8 @@ import '../tracer.dart';
 /// The decision actually used is echoed on the response's `x-amzn-trace-id`
 /// header as `Sampled=0|1`, which answers a caller's `Sampled=?`. The header
 /// is set before [handler] runs, so it is present even when the handler
-/// closes the response itself.
+/// closes the response itself. A handler that sets its own `x-amzn-trace-id`
+/// response header replaces it.
 ///
 /// Usage with `dart:io` [HttpServer]:
 /// ```dart

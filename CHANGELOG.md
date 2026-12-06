@@ -1,5 +1,81 @@
 # Changelog
 
+## 0.7.0
+
+### Changed
+
+- **Behaviour change — an incoming `Sampled=` decision is now honored.**
+  `tracer.trace(traceHeader:)`, `XRay.trace(traceHeader:)` and `handleTraced`
+  used to take `Root=` and `Parent=` from the incoming `X-Amzn-Trace-Id`
+  header and ignore `Sampled=`, so the local sampler decided every hop. An
+  upstream sampled trace then lost this hop most of the time (about 95% with
+  the default 5% sampler), and this hop told every downstream service
+  `Sampled=0`; an upstream unsampled trace was sometimes resampled, leaving
+  segments with no parent. Now `Sampled=1` and `Sampled=0` are used as-is and
+  the sampler is not called; it runs only for `Sampled=?`, a missing or
+  unrecognised flag, or no header. This matches the official AWS X-Ray SDKs
+  and the SDK's own Lambda path. A header with an invalid `Root=` still starts
+  a fresh trace, but its `Sampled=` is kept.
+  **Cost:** a service whose callers send `Sampled=1` now emits every such
+  trace instead of only its local sample, which raises daemon traffic and
+  X-Ray cost. `ReservoirSampler` budgets are now spent only by requests that
+  arrive without a decision.
+  **Opt-out:** public-facing services that receive headers from untrusted
+  clients should pass `trustUpstreamSampling: false` (see Added), so a client
+  cannot force every request to be traced. That includes services behind an
+  internet-facing Application Load Balancer (it passes a client's `Sampled=`
+  through unchanged) and behind an API Gateway REST API without active
+  tracing. With the opt-out, linkage is kept and the local sampler decides,
+  exactly as in 0.6.0. The no-op tracer used before `XRay.configure` never
+  honors an upstream decision.
+
+### Added
+
+- **`trustUpstreamSampling`** on the `XRayTracer` constructor (exposed as a
+  final field) and on `XRay.configure` (ignored when you pass `tracer:`, like
+  `sampling`). Defaults to `true`. It does not affect `runLambda`, whose
+  decision comes from the Lambda runtime.
+- **`run(segment, fn, sampled:)`.** A non-null `sampled` is used as the
+  trace's decision and the sampler is not called; `null` (the default) keeps
+  the sampler. Use it to apply a decision you already have, for example on a
+  service with both public and internal listeners.
+- **`lambda_context_missing` diagnostic.** Reported by
+  `XRay.runLambdaInvocation` when the captured `Lambda-Runtime-Trace-Id`
+  header has no valid parent id (see Fixed), at most once per
+  `LambdaTraceCapture`.
+- **`late_write` diagnostic.** A write that reaches a segment or subsegment
+  after it was serialized (an un-awaited `captureAsync` that finishes after its
+  trace, or a `TraceContext` / `tracer.annotate` used after its block returned)
+  used to be lost silently. It is still dropped, and the first one per entity
+  is now reported. The late close of a span already emitted as incomplete is
+  not reported.
+
+### Fixed
+
+- **`handleTraced` lost its response trace header.** It set
+  `x-amzn-trace-id` on the response after the handler returned, by which time
+  a normal `dart:io` handler had closed the response, so the set failed
+  silently. The header is now set before the handler runs and carries the
+  decision used (`Sampled=0|1`), which answers a caller's `Sampled=?`. A
+  handler that sets its own `x-amzn-trace-id` replaces it.
+- **Lambda fallback with no valid parent.** When `XRay.runLambdaInvocation`
+  found no usable parent id (no header captured, or a malformed `Parent=`),
+  it started a top-level segment under the header's `Root=`, adding a second
+  top-level segment to Lambda's trace, and let the local sampler decide
+  whatever the header's flag said. It now starts a fresh trace under a new id, keeps the header's
+  `Sampled=1` / `Sampled=0` (the sampler decides when there is none), and
+  reports `lambda_context_missing`.
+- **Finalization failures of sampled traces are reported.** A failure after
+  the traced code finished but before the send (the undrained-span sweep or
+  document assembly) was swallowed with no signal. It is still contained, and
+  for a sampled trace it is now reported once to `onSendError`, with the
+  segment as opened.
+- **Diagnostics go to the tracer that owns the trace.** A client built with
+  one tracer but called inside another tracer's trace reported to its own
+  tracer's `onDiagnostic`. Inside a trace, diagnostics now go to the tracer
+  that opened it, even when that tracer has no hook; outside a trace, nothing
+  changes. One tracer per process remains the supported setup.
+
 ## 0.6.0
 
 ### Added
