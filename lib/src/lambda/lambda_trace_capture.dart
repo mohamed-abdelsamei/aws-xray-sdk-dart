@@ -70,7 +70,8 @@ final class LambdaTraceContext {
 ///   //   return tracer.run(
 ///   //       Segment.begin(name: runtimeCtx.functionName,
 ///   //           traceId: TraceId.generate(),
-///   //           origin: 'AWS::Lambda::Function'), fn);
+///   //           origin: 'AWS::Lambda::Function'),
+///   //       fn, sampled: TraceId.parseSampled(capture.rawHeader));
 /// ]));
 /// ```
 ///

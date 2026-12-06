@@ -99,7 +99,7 @@ void main() {
     });
   });
 
-  group('sanitizeAnnotationKey warn-once (M7)', () {
+  group('sanitizeAnnotationKey warn-once', () {
     test('warns when a key is changed', () {
       final out = _captureStderr(() => sanitizeAnnotationKey('my-metric'));
       expect(out, contains('my-metric'));

@@ -59,12 +59,12 @@
   decision used (`Sampled=0|1`), which answers a caller's `Sampled=?`. A
   handler that sets its own `x-amzn-trace-id` replaces it.
 - **Lambda fallback with no valid parent.** When `XRay.runLambdaInvocation`
-  found no usable parent id (no header captured, or a malformed `Parent=`),
-  it started a top-level segment under the header's `Root=`, adding a second
-  top-level segment to Lambda's trace, and let the local sampler decide
-  whatever the header's flag said. It now starts a fresh trace under a new id, keeps the header's
-  `Sampled=1` / `Sampled=0` (the sampler decides when there is none), and
-  reports `lambda_context_missing`.
+  found no usable parent id (no header captured, or a malformed `Parent=` or
+  `Root=`), it started a top-level segment under the header's `Root=`, adding
+  a second top-level segment to Lambda's trace, and let the local sampler
+  decide whatever the header's flag said. It now starts a fresh trace under a
+  new id, keeps the header's `Sampled=1` / `Sampled=0` (the sampler decides
+  when there is none), and reports `lambda_context_missing`.
 - **Finalization failures of sampled traces are reported.** A failure after
   the traced code finished but before the send (the undrained-span sweep or
   document assembly) was swallowed with no signal. It is still contained, and

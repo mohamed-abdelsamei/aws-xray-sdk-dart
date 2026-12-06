@@ -411,7 +411,9 @@ independent **subsegment document** parented to Lambda's auto-created segment.
 // In your Lambda runtime loop, after parsing the Lambda-Runtime-Trace-Id header:
 final rawHeader = ctx.traceId ?? '';
 final traceId   = TraceId.tryParse(rawHeader) ?? TraceId.generate();
-final parentId  = TraceId.parseParentId(rawHeader);   // 'Parent=' field
+// 'Parent=' field, unvalidated. LambdaTraceCapture.context().parentId and
+// XRay.runLambdaInvocation validate it and fall back on a malformed header.
+final parentId  = TraceId.parseParentId(rawHeader);
 final sampled   = TraceId.parseSampled(rawHeader);  // null when absent or '?'
 
 if (parentId != null) {
@@ -502,7 +504,7 @@ void main() {
 ```
 
 When the captured header has no valid parent id (nothing was captured, or its
-`Parent=` is malformed), the handler cannot be linked to Lambda's segment.
+`Parent=` or `Root=` is malformed), the handler cannot be linked to Lambda's segment.
 Inside a real Lambda this usually means the runtime loop is not running inside
 `capture.run(...)`. `runLambdaInvocation` then:
 

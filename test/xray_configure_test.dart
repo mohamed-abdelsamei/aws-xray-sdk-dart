@@ -41,7 +41,7 @@ void main() {
       expect(XRay.isConfigured, isFalse);
     });
 
-    test('no-op tracer fails CLOSED off-zone; real tracer fails open (C4)', () {
+    test('no-op tracer fails CLOSED off-zone; real tracer fails open', () {
       // Outside any run() zone, the unconfigured no-op must report not-sampled
       // so instrumentation never injects Sampled=1 for a segment it will never
       // emit. A real tracer keeps the fail-open behavior for manual segments.
@@ -121,7 +121,7 @@ void main() {
       expect(sender.sent, hasLength(1));
     });
 
-    test('client built BEFORE configure still traces afterward (C1)', () async {
+    test('client built BEFORE configure still traces afterward', () async {
       final inner = _MockClient(200);
       // Build the wrapped client while tracing is unconfigured — the common
       // field-initializer / constructor case. It must bind to whatever tracer
