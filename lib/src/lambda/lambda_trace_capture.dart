@@ -132,13 +132,16 @@ final class LambdaTraceCapture {
   /// internally consistent, even if a concurrent `/invocation/next` poll
   /// overwrites the captured value mid-call (custom/batched runtimes).
   LambdaTraceContext context() {
-    final header = _slot.value;
+    final snap = lambdaHeaderSnapshot(this);
     return LambdaTraceContext(
-      traceId: TraceId.tryParse(header) ?? TraceId.generate(),
-      parentId: validParentId(header),
-      sampled: TraceId.parseSampled(header) ?? true,
+      traceId: snap.traceId,
+      parentId: snap.parentId,
+      sampled: snap.sampled ?? true,
     );
   }
+
+  // Set once the missing-parent diagnostic has been reported for this capture.
+  bool _missingContextReported = false;
 
   void _capture(String? header) {
     if (header == null || header.isEmpty) return;
@@ -148,6 +151,29 @@ final class LambdaTraceCapture {
     _slot.value = header;
     _fallback.value = header;
   }
+}
+
+/// Internal, hidden from the package barrel: reads [capture]'s current header
+/// once and parses all three fields from that one snapshot. [sampled] is the
+/// header's raw `Sampled=` flag (`null` when absent or unrecognised), unlike
+/// [LambdaTraceContext.sampled], which defaults to `true`.
+({TraceId traceId, String? parentId, bool? sampled}) lambdaHeaderSnapshot(
+    LambdaTraceCapture capture) {
+  final header = capture._slot.value;
+  return (
+    traceId: TraceId.tryParse(header) ?? TraceId.generate(),
+    parentId: validParentId(header),
+    sampled: TraceId.parseSampled(header),
+  );
+}
+
+/// Internal, hidden from the package barrel: returns `true` the first time it
+/// is called for [capture] and `false` afterwards, so the missing-context
+/// diagnostic is reported at most once per capture instance.
+bool claimMissingContextReport(LambdaTraceCapture capture) {
+  if (capture._missingContextReported) return false;
+  capture._missingContextReported = true;
+  return true;
 }
 
 /// Wraps an inner [http.Client], sniffing the `lambda-runtime-trace-id`

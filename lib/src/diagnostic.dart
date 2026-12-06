@@ -11,6 +11,11 @@ import 'dart:async';
 ///   call carried on with less (or no) tracing data;
 /// * `daemon_address_invalid` - `AWS_XRAY_DAEMON_ADDRESS` was set but could not
 ///   be parsed, so the default `127.0.0.1:2000` is used;
+/// * `lambda_context_missing` - `XRay.runLambdaInvocation` found no valid
+///   parent id in the captured `Lambda-Runtime-Trace-Id` header (none was
+///   captured, or its `Parent=` is malformed), so it started a fresh top-level
+///   segment instead of parenting under Lambda's segment; reported at most
+///   once per `LambdaTraceCapture`;
 /// * `node_trimmed` - a single segment or subsegment was too large for one
 ///   UDP datagram even on its own, so its metadata was shortened (or it was
 ///   reduced to a bare node) before sending.

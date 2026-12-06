@@ -63,4 +63,5 @@ export 'src/http/xray_base_client.dart';
 export 'src/http/xray_server_middleware.dart';
 
 // Lambda trace-header capture
-export 'src/lambda/lambda_trace_capture.dart';
+export 'src/lambda/lambda_trace_capture.dart'
+    hide lambdaHeaderSnapshot, claimMissingContextReport;
