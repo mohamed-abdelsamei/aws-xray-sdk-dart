@@ -44,6 +44,10 @@ final _sampledKey = #_xraySampled;
 // Zone key for the [_SendReport] of the segment send in progress.
 final _sendReportKey = #_xraySendReport;
 
+// Zone key for the error a test forces at finalization (see
+// [runWithFinalizationFaultForTesting]).
+final _finalizationFaultKey = #_xrayFinalizationFault;
+
 /// One segment send's failure report: forwards the first error to the
 /// tracer's `onSendError` and ignores the rest (at most once per send).
 final class _SendReport {
@@ -89,6 +93,17 @@ XRayTracer newTracerWithUdpSeamsForTesting({
       resolver: resolver,
       socketFactory: socketFactory,
     );
+
+/// Internal test seam, hidden from the package barrel: runs [body] so that
+/// every `run` / `runLambda` started inside it throws [fault] during
+/// finalization (after the undrained-span sweep, before the segment is built
+/// and sent). No public input can make finalization throw, so this is the only
+/// way to exercise that path.
+Future<T> runWithFinalizationFaultForTesting<T>(
+  Object fault,
+  Future<T> Function() body,
+) =>
+    runZoned(body, zoneValues: {_finalizationFaultKey: fault});
 
 /// What to do when a subsegment is recorded but there is no active trace in
 /// the current zone to attach it to (the data would otherwise be dropped).
@@ -232,7 +247,10 @@ final class XRayTracer {
   /// serialization error, or a sender that throws). When the tracer builds its
   /// own [UdpSender] (no `sender` argument), local transport failures it
   /// contains (resolve, bind, datagram send) are reported here too; UDP still
-  /// cannot detect a daemon that is not listening. Fires at most once per
+  /// cannot detect a daemon that is not listening. A sampled trace whose
+  /// finalization fails before the send (sweep or document assembly) is
+  /// reported here too, with the segment as opened (for [runLambda], its
+  /// virtual segment). Fires at most once per
   /// send. The error is still swallowed so tracing never faults the app; this
   /// is the observability hook. Must not throw.
   final void Function(Segment segment, Object error)? onSendError;
@@ -468,21 +486,25 @@ final class XRayTracer {
           root.recordUncaught(e);
           rethrow;
         } finally {
-          // Transport containment: a Sender (or scope-serialization) failure
-          // during finalization must never fault or mask the traced operation.
-          // A throw from this `finally` would supersede fn's return value or its
-          // original exception, so it is swallowed here. The tracer contains
-          // silently; per-Sender observability (e.g. UdpSender.onError) is each
-          // sender's concern.
+          // Finalization must never fault or mask the traced operation: a
+          // throw from this `finally` would supersede fn's return value or its
+          // original exception, so nothing escapes it. Anything caught
+          // below happened before the send (sweep, segment or subsegment
+          // assembly), because closeSegment and `_sendReported` contain and
+          // report their own send and encode failures (neither rethrows). A sampled trace is lost in that case, so
+          // it is reported to onSendError once; an unsampled one would have
+          // been dropped anyway and is not.
           try {
             // Close any span whose body stream was never drained (so its
             // close never fired) and attach it to its parent before
             // serialization — otherwise it would be silently dropped. Runs
             // inside this containment so a sweep throw can never escape.
             state.sweep();
+            final fault = Zone.current[_finalizationFaultKey];
+            if (fault != null) throw fault;
             await onComplete(root);
-          } catch (_) {
-            // Intentionally ignored — tracing must never break the application.
+          } catch (e) {
+            if (sampled) _SendReport(segment, onSendError).notify(e);
           }
         }
       },
